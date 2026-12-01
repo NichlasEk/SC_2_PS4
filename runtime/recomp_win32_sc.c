@@ -37,7 +37,7 @@ static uint32_t g_tls_next = 1;
 static pthread_mutex_t g_tls_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 /* Real Win32 Events backed by pthread_cond */
-#define MAX_WIN32_EVENTS 64
+#define MAX_WIN32_EVENTS 2048
 #define EVENT_HANDLE_BASE 0x41000001u
 typedef struct Win32Event {
     int used;
@@ -79,6 +79,17 @@ static void sc_set_event(uint32_t h, int state) {
     pthread_mutex_unlock(&ev->mtx);
 }
 void recomp_signal_event(uint32_t h) { sc_set_event(h, 1); }
+void recomp_close_event(uint32_t h) {
+    if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return;
+    pthread_mutex_lock(&g_events_alloc_mtx);
+    Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
+    if (ev->used) {
+        ev->used = 0;
+        pthread_cond_destroy(&ev->cond);
+        pthread_mutex_destroy(&ev->mtx);
+    }
+    pthread_mutex_unlock(&g_events_alloc_mtx);
+}
 
 uint32_t recomp_wait_for_single_object(uint32_t h, uint32_t ms) {
     if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return 0u;

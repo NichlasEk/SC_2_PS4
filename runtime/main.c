@@ -155,6 +155,7 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "[recomp] Stopped: halted=%d exit_code=%u calls=%llu eax=0x%08x esp=0x%08x\n",
             cpu.halted, cpu.exit_code, (unsigned long long)cpu.call_count, cpu.eax, cpu.esp);
+    { extern void recomp_dump_call_ring(void); recomp_dump_call_ring(); }
 
     hal_shutdown();
 #ifdef __PS4__

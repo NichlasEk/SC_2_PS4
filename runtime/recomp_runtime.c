@@ -440,8 +440,22 @@ static int scode_find_kind(uint32_t handle) {
 }
 
 static int g_trace_calls = -1;
-static uint32_t g_call_ring[16];
-static uint32_t g_call_ring_pos = 0;
+static __thread uint32_t g_call_ring[16];
+static __thread uint32_t g_call_ring_pos = 0;
+
+void recomp_dump_call_ring(void) {
+    fprintf(stderr, "[recomp] recent calls:");
+    for (int i = 0; i < 16; ++i) {
+        uint32_t a = g_call_ring[(g_call_ring_pos + i) & 15u];
+        if (a >= RECOMP_IAT_TRAMPOLINE_BASE && a < RECOMP_IAT_TRAMPOLINE_BASE + g_import_count * 4u) {
+            uint32_t idx = (a - RECOMP_IAT_TRAMPOLINE_BASE) / 4u;
+            fprintf(stderr, " %s", g_imports[idx].name);
+        } else {
+            fprintf(stderr, " 0x%08x", a);
+        }
+    }
+    fprintf(stderr, "\n");
+}
 
 void recomp_call(RecompCpu *cpu, uint32_t addr) {
     if (cpu->halted) return;

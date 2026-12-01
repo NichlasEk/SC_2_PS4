@@ -711,9 +711,14 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     if (strcmp(name, "CloseHandle") == 0) {
         uint32_t h = arg32(cpu, 0);
         if (h >= FILE_HANDLE_BASE && h < FILE_HANDLE_BASE + MAX_OPEN_FILES) {
+            pthread_mutex_lock(&g_files_mtx);
             uint32_t i = h - FILE_HANDLE_BASE;
             if (g_files[i].fp) { fclose(g_files[i].fp); g_files[i].fp = NULL; }
             if (g_files[i].mem) { free(g_files[i].mem); g_files[i].mem = NULL; g_files[i].size = 0; g_files[i].pos = 0; }
+            pthread_mutex_unlock(&g_files_mtx);
+        } else if (h >= 0x41000001u && h < 0x41000801u) {
+            extern void recomp_close_event(uint32_t h);
+            recomp_close_event(h);
         }
         stdcall_ret(cpu, 1, 1);
         return;
