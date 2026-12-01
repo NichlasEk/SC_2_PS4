@@ -78,13 +78,15 @@ int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int
 #ifdef __PS4__
     if (strncmp(g_game_root, "/app0", 5) == 0) {
         if (for_write) {
-            mkdir("/data/messiah", 0777);
-            mkdir("/data/messiah/SAVE", 0777);
-            root = "/data/messiah";
+            mkdir("/data/starcraft", 0777);
+            mkdir("/data/starcraft/characters", 0777);
+            mkdir("/data/starcraft/save", 0777);
+            mkdir("/data/starcraft/maps", 0777);
+            root = "/data/starcraft";
         } else {
             char probe_rw[1024];
             struct stat st;
-            snprintf(probe_rw, sizeof(probe_rw), "/data/messiah/%s", rel);
+            snprintf(probe_rw, sizeof(probe_rw), "/data/starcraft/%s", rel);
             if (stat(probe_rw, &st) == 0 && !S_ISDIR(st.st_mode)) {
                 snprintf(out, out_sz, "%s", probe_rw);
                 return 0;
@@ -737,7 +739,15 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
             file_pat = sl + 1;
         }
         char resolved_dir[1024];
-        recomp_resolve_game_path(dir_part, resolved_dir, sizeof(resolved_dir), 0);
+        int rw_dir = 0;
+#ifdef __PS4__
+        if (strstr(dir_part, "characters") || strstr(dir_part, "CHARACTERS") ||
+            strstr(dir_part, "Characters") || strstr(dir_part, "save") ||
+            strstr(dir_part, "SAVE") || strstr(dir_part, "Save")) {
+            rw_dir = 1;
+        }
+#endif
+        recomp_resolve_game_path(dir_part, resolved_dir, sizeof(resolved_dir), rw_dir);
         DIR *d = opendir(resolved_dir);
         if (!d) { g_last_error = 2; stdcall_ret(cpu, 2, 0xFFFFFFFFu); return; }
         struct dirent *ent;

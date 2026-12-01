@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a PS4 fPKG for Messiah (static recomp). Game data is included with --include-data."""
+"""Build a PS4 fPKG for StarCraft (static recomp). Game data is included with --include-data."""
 import argparse
 import hashlib
 import json
@@ -11,37 +11,36 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 
-def find_pkgtool(sdk: Path, repo_root: Path) -> Path:
+def find_pkgtool(sdk: Path) -> Path:
     candidates = [
         sdk / "bin/linux/PkgTool.Core",
-        repo_root.parent / "ps4-scummvm/PkgTool.Core-linux-x64-0.2.231/PkgTool.Core",
+        Path("/run/media/nichlas/Kingston1TB/ps4-scummvm/PkgTool.Core-linux-x64-0.2.231/PkgTool.Core"),
     ]
     for c in candidates:
         if c.is_file() and os.access(c, os.X_OK):
             return c
-    raise SystemExit("Missing PkgTool.Core (checked OpenOrbis SDK and sibling ps4-scummvm)")
+    raise SystemExit("Missing PkgTool.Core (checked OpenOrbis SDK and local ps4-scummvm)")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--include-data", action="store_true", help="Bundle media/extracted/app into /app0/app")
-    ap.add_argument("--title", default="Messiah")
-    ap.add_argument("--title-id", default="MESS00001")
-    ap.add_argument("--content-id", default="IV0000-MESS00001_00-MESSIAHRECOMP001")
+    ap.add_argument("--include-data", action="store_true", help="Bundle extracted/game into /app0/app")
+    ap.add_argument("--title", default="StarCraft")
+    ap.add_argument("--title-id", default="STCR00001")
+    ap.add_argument("--content-id", default="IV0000-STCR00001_00-STARCRAFTRECOMP1")
     args = ap.parse_args()
 
     recomp_dir = Path(__file__).resolve().parents[1]
-    repo_root = recomp_dir.parent
     sdk = Path(os.environ.get("OO_PS4_TOOLCHAIN", "/opt/openorbis/OpenOrbis/PS4Toolchain"))
-    tool = find_pkgtool(sdk, repo_root)
+    tool = find_pkgtool(sdk)
 
     eboot = recomp_dir / "build-ps4/runtime/eboot.bin"
     if not eboot.is_file():
-        raise SystemExit(f"Missing {eboot} — run recomp/tools/build-ps4.sh first")
+        raise SystemExit(f"Missing {eboot} — run tools/build-ps4.sh first")
 
     dist = recomp_dir / "build-ps4/dist"
     dist.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix="messiah-pkg-", dir=recomp_dir / "build-ps4"))
+    stage = Path(tempfile.mkdtemp(prefix="starcraft-pkg-", dir=recomp_dir / "build-ps4"))
 
     files: list[str] = []
     env = os.environ.copy()
@@ -77,13 +76,16 @@ def main() -> None:
 
     # Bundle game data under /app0/app/
     if args.include_data:
-        app_dir = repo_root / "media/extracted/app"
-        if not (app_dir / "MessiahD3D.exe").is_file():
+        app_dir = recomp_dir / "extracted/game"
+        if not (app_dir / "StarCraft.exe").is_file():
             raise SystemExit(f"Missing game data in {app_dir}")
         for src in sorted(app_dir.rglob("*")):
             if src.is_file():
-                rel = "app/" + src.relative_to(app_dir).as_posix()
-                copy(src, rel)
+                rel_path = src.relative_to(app_dir).as_posix()
+                # Skip temporary local save/character files from Linux testing
+                if rel_path.lower().startswith(("characters/", "save/")):
+                    continue
+                copy(src, "app/" + rel_path)
 
     # Generate param.sfo
     sfo = stage / "sce_sys/param.sfo"
@@ -134,7 +136,7 @@ def main() -> None:
 
     run(tool, "pkg_build", "project.gp4", stage)
 
-    out_name = "Messiah-PS4-Private-Test.pkg" if args.include_data else "Messiah-PS4-NoData.pkg"
+    out_name = "StarCraft-PS4-Private-Test.pkg" if args.include_data else "StarCraft-PS4-NoData.pkg"
     pkg_out = dist / out_name
     shutil.copyfile(stage / f"{args.content_id}.pkg", pkg_out)
     run(tool, "pkg_validate", pkg_out)

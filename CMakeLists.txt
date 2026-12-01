@@ -23,10 +23,28 @@ if(CMAKE_CROSSCOMPILING)
     set(PS4_STACK "/run/media/nichlas/Kingston1TB/ScummVM-PS4/.tools/opengnm-stack"
         CACHE PATH "Existing local OpenGNM/Vulkan stack")
 
+    set(PS4_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/hal/shaders")
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/scene_shaders.h"
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-scene-shaders.py"
+                "${GLSLANG}"
+                "${PS4_SHADER_DIR}"
+                "${CMAKE_CURRENT_BINARY_DIR}/scene_shaders.h"
+        DEPENDS
+            "${PS4_SHADER_DIR}/scene.vert"
+            "${PS4_SHADER_DIR}/scene.frag"
+            "${PS4_SHADER_DIR}/background.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-scene-shaders.py"
+        VERBATIM
+    )
+
     add_executable(starcraft_recomp
         ${RECOMP_COMMON_SOURCES}
         hal/hal_ps4_vk.c
         hal/ps4_gpu.c
+        hal/present.c
+        "${CMAKE_CURRENT_BINARY_DIR}/scene_shaders.h"
     )
 
     target_include_directories(starcraft_recomp PRIVATE

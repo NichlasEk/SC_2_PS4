@@ -6,30 +6,26 @@
 #include <stdio.h>
 #include <string.h>
 
-extern uint8_t *g_recomp_mem;
-extern uint32_t g_recomp_mem_size;
-
-/* MessiahD3D.exe built-in cheat/debug RAM flags (from WinMain CLI switch table) */
-#define MESSIAH_VA_GOD_MODE   0x004EAB30u /* +i */
-#define MESSIAH_VA_CHEAT_KEYS 0x004EAB0Cu /* +c (VCheatKeys) */
-#define MESSIAH_VA_NO_AI      0x004FDB34u /* +g */
-
 static int      g_ovl_open = 0;
 static int      g_ovl_cursor = 0;
-static int      g_ovl_aspect_43 = 0; /* 0 = 16:9 Widescreen, 1 = 4:3 Pillarbox */
-static uint8_t  g_ovl_inject_dik = 0;
-static int      g_ovl_inject_frames = 0;
+static int      g_ovl_aspect_43 = 1;    /* 1 = 4:3 Pillarbox (native SC), 0 = 16:9 Wide */
+static int      g_ovl_cursor_speed = 1; /* 0 = Slow, 1 = Normal, 2 = Fast */
 
-static uint32_t ovl_r32(uint32_t va) {
-    if (!g_recomp_mem || va + 4u > g_recomp_mem_size) return 0;
-    uint32_t v;
-    memcpy(&v, g_recomp_mem + va, 4);
-    return v;
-}
+/* Queued text/cheat injection buffer ('\n' = VK_RETURN) */
+static char     g_ovl_type_buf[128];
+static size_t   g_ovl_type_pos = 0;
+static size_t   g_ovl_type_len = 0;
+static int      g_ovl_type_delay = 0;
 
-static void ovl_w32(uint32_t va, uint32_t v) {
-    if (!g_recomp_mem || va + 4u > g_recomp_mem_size) return;
-    memcpy(g_recomp_mem + va, &v, 4);
+static void ovl_queue_text(const char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    if (n >= sizeof(g_ovl_type_buf)) n = sizeof(g_ovl_type_buf) - 1;
+    memcpy(g_ovl_type_buf, s, n);
+    g_ovl_type_buf[n] = '\0';
+    g_ovl_type_pos = 0;
+    g_ovl_type_len = n;
+    g_ovl_type_delay = 2;
 }
 
 /* Minimal 5x7 bitmap font (rows 0..6, bit 4 = left .. bit 0 = right) */
@@ -93,13 +89,13 @@ static void ovl_handle_input(uint32_t prev, uint32_t curr,
     if (pressed & btn_cross) {
         switch (g_ovl_cursor) {
             case 0: g_ovl_aspect_43 = !g_ovl_aspect_43; break;
-            case 1: ovl_w32(MESSIAH_VA_GOD_MODE, ovl_r32(MESSIAH_VA_GOD_MODE) ? 0u : 1u); break;
-            case 2: ovl_w32(MESSIAH_VA_CHEAT_KEYS, ovl_r32(MESSIAH_VA_CHEAT_KEYS) ? 0u : 1u); break;
-            case 3: ovl_w32(MESSIAH_VA_NO_AI, ovl_r32(MESSIAH_VA_NO_AI) ? 0u : 1u); break;
-            case 4: ovl_w32(MESSIAH_VA_CHEAT_KEYS, 1u); g_ovl_inject_dik = 0x02; g_ovl_inject_frames = 5; g_ovl_open = 0; break; /* DIK_1: Fly Up */
-            case 5: ovl_w32(MESSIAH_VA_CHEAT_KEYS, 1u); g_ovl_inject_dik = 0x0F; g_ovl_inject_frames = 5; g_ovl_open = 0; break; /* DIK_TAB: Warp Fwd */
-            case 6: ovl_w32(MESSIAH_VA_CHEAT_KEYS, 1u); g_ovl_inject_dik = 0x09; g_ovl_inject_frames = 5; g_ovl_open = 0; break; /* DIK_8: Spawn */
-            case 7: ovl_w32(MESSIAH_VA_CHEAT_KEYS, 1u); g_ovl_inject_dik = 0x3D; g_ovl_inject_frames = 5; g_ovl_open = 0; break; /* DIK_F3: Wireframe */
+            case 1: g_ovl_cursor_speed = (g_ovl_cursor_speed + 1) % 3; break;
+            case 2: ovl_queue_text("Commander\n"); g_ovl_open = 0; break;
+            case 3: ovl_queue_text("\npower overwhelming\n"); g_ovl_open = 0; break;
+            case 4: ovl_queue_text("\nshow me the money\n"); g_ovl_open = 0; break;
+            case 5: ovl_queue_text("\nblack sheep wall\n"); g_ovl_open = 0; break;
+            case 6: ovl_queue_text("\noperation cwal\n"); g_ovl_open = 0; break;
+            case 7: ovl_queue_text("\nthere is no cow level\n"); g_ovl_open = 0; break;
             case 8: g_ovl_open = 0; break;
         }
     }
@@ -128,40 +124,39 @@ static void ovl_draw_text(OvlRectFn rect, float x, float y, float px, float py,
 static void ovl_render_menu(OvlRectFn rect) {
     if (!g_ovl_open) return;
     /* Coordinates in NDC [-1..+1] */
-    rect(-0.56f, -0.66f, 0.56f, 0.66f, 0.00f, 0.72f, 1.00f, 0.90f); /* Cyan border */
-    rect(-0.54f, -0.64f, 0.54f, 0.64f, 0.03f, 0.05f, 0.10f, 0.92f); /* Dark panel */
+    rect(-0.62f, -0.70f, 0.62f, 0.70f, 0.00f, 0.72f, 1.00f, 0.90f); /* Cyan border */
+    rect(-0.60f, -0.68f, 0.60f, 0.68f, 0.03f, 0.05f, 0.10f, 0.94f); /* Dark panel */
 
-    ovl_draw_text(rect, -0.46f, -0.56f, 0.0055f, 0.0095f, "MESSIAH PS4 MENU (L3+R3)", 0.25f, 0.88f, 1.00f, 1.0f);
-    rect(-0.48f, -0.45f, 0.48f, -0.44f, 0.15f, 0.55f, 0.75f, 0.8f);
+    ovl_draw_text(rect, -0.52f, -0.60f, 0.0055f, 0.0095f, "STARCRAFT PS4 MENU (L3+R3)", 0.25f, 0.88f, 1.00f, 1.0f);
+    rect(-0.54f, -0.49f, 0.54f, -0.48f, 0.15f, 0.55f, 0.75f, 0.8f);
 
+    const char *speeds[3] = { "SLOW", "NORMAL", "FAST" };
     const char *labels[OVL_ITEM_COUNT];
-    char b0[40], b1[40], b2[40], b3[40];
+    char b0[48], b1[48];
     snprintf(b0, sizeof(b0), "ASPECT RATIO: %s", g_ovl_aspect_43 ? "4:3 PILLAR" : "16:9 WIDE");
-    snprintf(b1, sizeof(b1), "GOD MODE: %s", ovl_r32(MESSIAH_VA_GOD_MODE) ? "ON" : "OFF");
-    snprintf(b2, sizeof(b2), "CHEAT KEYS: %s", ovl_r32(MESSIAH_VA_CHEAT_KEYS) ? "ON" : "OFF");
-    snprintf(b3, sizeof(b3), "FREEZE ENEMY AI: %s", ovl_r32(MESSIAH_VA_NO_AI) ? "ON" : "OFF");
+    snprintf(b1, sizeof(b1), "CURSOR SPEED: %s", speeds[g_ovl_cursor_speed % 3]);
     labels[0] = b0;
     labels[1] = b1;
-    labels[2] = b2;
-    labels[3] = b3;
-    labels[4] = "TELEPORT UP (FLY)";
-    labels[5] = "TELEPORT FORWARD";
-    labels[6] = "SPAWN WEAPON/ACTOR";
-    labels[7] = "TOGGLE WIREFRAME";
+    labels[2] = "TYPE NAME: COMMANDER";
+    labels[3] = "CHEAT: POWER OVERWHELMING";
+    labels[4] = "CHEAT: SHOW ME THE MONEY";
+    labels[5] = "CHEAT: BLACK SHEEP WALL";
+    labels[6] = "CHEAT: OPERATION CWAL";
+    labels[7] = "CHEAT: THERE IS NO COW LEVEL";
     labels[8] = "CLOSE MENU";
 
     for (int i = 0; i < OVL_ITEM_COUNT; ++i) {
-        float y = -0.37f + i * 0.105f;
+        float y = -0.41f + i * 0.105f;
         int sel = (i == g_ovl_cursor);
         if (sel) {
-            rect(-0.49f, y - 0.015f, 0.49f, y + 0.075f, 0.08f, 0.35f, 0.55f, 0.85f);
-            ovl_draw_text(rect, -0.46f, y, 0.005f, 0.0085f, ">", 1.0f, 0.85f, 0.2f, 1.0f);
+            rect(-0.55f, y - 0.015f, 0.55f, y + 0.075f, 0.08f, 0.35f, 0.55f, 0.85f);
+            ovl_draw_text(rect, -0.52f, y, 0.0048f, 0.0085f, ">", 1.0f, 0.85f, 0.2f, 1.0f);
         }
-        ovl_draw_text(rect, -0.41f, y, 0.005f, 0.0085f, labels[i],
+        ovl_draw_text(rect, -0.47f, y, 0.0048f, 0.0085f, labels[i],
                       sel ? 1.0f : 0.82f, sel ? 0.98f : 0.86f, sel ? 0.80f : 0.92f, 1.0f);
     }
 
-    ovl_draw_text(rect, -0.46f, 0.56f, 0.0042f, 0.0072f, "X: SELECT   O: CLOSE", 0.55f, 0.70f, 0.82f, 1.0f);
+    ovl_draw_text(rect, -0.52f, 0.58f, 0.0040f, 0.0070f, "X: SELECT  O: CLOSE  L2: PRECISION", 0.55f, 0.70f, 0.82f, 1.0f);
 }
 
 #endif /* RECOMP_PS4_OVERLAY_H */
