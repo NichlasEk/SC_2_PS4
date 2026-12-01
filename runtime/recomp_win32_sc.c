@@ -624,13 +624,8 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         if (tid_ptr) mem_w32(cpu, tid_ptr, tid);
         uint32_t real_fn = (start == 0x004b8750u && param && param + 0x50u < cpu->mem_size) ? mem_r32(cpu, param + 0x48u) : 0u;
         fprintf(stderr, "[win32] CreateThread(start=0x%08x, param=0x%08x, real_fn=0x%08x)\n", start, param, real_fn);
-        if (start == 0x01010660u) {
-            /* Return 0 for storm.dll CD async reader so it falls back to synchronous reading */
-            sc_stdcall_ret(cpu, 6, 0u);
-            return 1;
-        }
         if (start != 0u) {
-            /* Spawn real pthread for StarCraft audio/voice/music (0x004b8750) and storm.dll SNet turn thread (0x0101c560)! */
+            /* Spawn real pthread for StarCraft audio/voice (0x004b8750), SFileDda music (0x01010660), and SNet (0x0101c560)! */
             uint32_t stack_sz = 1024u * 1024u;
             uint32_t stack_base = recomp_heap_alloc(cpu, stack_sz, 0);
             if (stack_base) {

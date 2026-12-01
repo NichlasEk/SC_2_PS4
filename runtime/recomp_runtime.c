@@ -635,13 +635,6 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
         return;
     }
 
-    /* Disable storm.dll async CD read-ahead thread (0x010101f0) so MPQ reads stay synchronous */
-    if (addr == 0x010101f0u) {
-        cpu->eax = 0u;
-        cpu->esp += 32u;
-        return;
-    }
-
     /* SFileOpenArchive(name, prio, flags, phMpq): clear CD-ROM async flag so Install.exe reads synchronously */
     if (addr == 0x01012ad0u) {
         uint32_t fl = mem_r32(cpu, cpu->esp + 12u);
