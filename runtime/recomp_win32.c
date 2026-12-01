@@ -1,0 +1,1093 @@
+#include "recomp_cpu.h"
+#include "recomp_hal.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+
+extern const char *recomp_import_dll(uint32_t idx);
+extern const char *recomp_import_name(uint32_t idx);
+extern int recomp_register_dynamic_import(const char *dll, const char *name);
+
+/* External COM entry points (implemented in recomp_com.c) */
+extern uint32_t recomp_ddraw_enumerate_a(RecompCpu *cpu, uint32_t cb, uint32_t ctx);
+extern uint32_t recomp_ddraw_enumerate_ex_a(RecompCpu *cpu, uint32_t cb, uint32_t ctx, uint32_t flags);
+extern uint32_t recomp_ddraw_create_ex(RecompCpu *cpu, uint32_t guid, uint32_t ppdd, uint32_t iid, uint32_t unk);
+extern uint32_t recomp_dinput_create_ex(RecompCpu *cpu, uint32_t hinst, uint32_t ver, uint32_t riid, uint32_t ppdi, uint32_t unk);
+extern uint32_t recomp_co_create_instance(RecompCpu *cpu, uint32_t clsid, uint32_t unk, uint32_t ctx, uint32_t riid, uint32_t ppv);
+extern uint32_t recomp_audiere_open_device(RecompCpu *cpu, uint32_t name, uint32_t params);
+extern uint32_t recomp_audiere_open_sample_source(RecompCpu *cpu, uint32_t filename, uint32_t fmt);
+extern uint32_t recomp_audiere_open_sound(RecompCpu *cpu, uint32_t dev, uint32_t src, uint32_t streaming);
+
+static inline uint32_t arg32(const RecompCpu *cpu, int idx) {
+    return mem_r32(cpu, cpu->esp + 4u + (uint32_t)idx * 4u);
+}
+static inline void stdcall_ret(RecompCpu *cpu, int nargs, uint32_t ret_val) {
+    cpu->eax = ret_val;
+    cpu->esp += 4u + (uint32_t)nargs * 4u;
+}
+
+static uint32_t g_last_error = 0;
+static uint32_t g_cmdline_va = 0;
+static uint32_t g_env_a_va = 0;
+static uint32_t g_env_w_va = 0;
+static char     g_game_root[512] = "extracted/game";
+static char     g_cur_dir[512] = "C:\\StarCraft";
+
+void recomp_set_game_root(const char *root) {
+    if (root && root[0]) {
+        snprintf(g_game_root, sizeof(g_game_root), "%s", root);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Case-insensitive path resolution inside g_game_root
+ * -------------------------------------------------------------------------- */
+int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int for_write) {
+    char rel[512];
+    const char *p = win_path;
+    /* Strip drive prefix like C:\Messiah\ or .\ */
+    if (p[0] && p[1] == ':') {
+        p += 2;
+        if (*p == '\\' || *p == '/') p++;
+        if (strncasecmp(p, "StarCraft\\", 10) == 0 || strncasecmp(p, "StarCraft/", 10) == 0) {
+            p += 10;
+        }
+    }
+    while (*p == '.' && (p[1] == '\\' || p[1] == '/')) p += 2;
+    while (*p == '\\' || *p == '/') p++;
+
+    size_t ri = 0;
+    for (; *p && ri + 1 < sizeof(rel); ++p) {
+        rel[ri++] = (*p == '\\') ? '/' : *p;
+    }
+    rel[ri] = '\0';
+
+    /* Walk each component case-insensitively under root */
+    const char *root = g_game_root;
+#ifdef __PS4__
+    if (strncmp(g_game_root, "/app0", 5) == 0) {
+        if (for_write) {
+            mkdir("/data/messiah", 0777);
+            mkdir("/data/messiah/SAVE", 0777);
+            root = "/data/messiah";
+        } else {
+            char probe_rw[1024];
+            struct stat st;
+            snprintf(probe_rw, sizeof(probe_rw), "/data/messiah/%s", rel);
+            if (stat(probe_rw, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                snprintf(out, out_sz, "%s", probe_rw);
+                return 0;
+            }
+        }
+    }
+#endif
+    snprintf(out, out_sz, "%s", root);
+    char *tok_save = NULL;
+    char rel_copy[512];
+    snprintf(rel_copy, sizeof(rel_copy), "%s", rel);
+    char *comp = strtok_r(rel_copy, "/", &tok_save);
+    while (comp) {
+        if (strcmp(comp, ".") == 0) {
+            comp = strtok_r(NULL, "/", &tok_save);
+            continue;
+        }
+        DIR *d = opendir(out);
+        int found = 0;
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strcasecmp(ent->d_name, comp) == 0) {
+                    size_t cur = strlen(out);
+                    snprintf(out + cur, out_sz - cur, "/%s", ent->d_name);
+                    found = 1;
+                    break;
+                }
+            }
+            closedir(d);
+        }
+        if (!found) {
+            size_t cur = strlen(out);
+            snprintf(out + cur, out_sz - cur, "/%s", comp);
+            if (!for_write) {
+                /* Keep going in case caller checks stat */
+            }
+        }
+        comp = strtok_r(NULL, "/", &tok_save);
+    }
+    return 0;
+}
+
+/* File handle table: handles 0x30000001.. */
+#define MAX_OPEN_FILES 128
+#define FILE_HANDLE_BASE 0x30000001u
+typedef struct OpenFile {
+    FILE    *fp;
+    uint8_t *mem;
+    size_t   size;
+    size_t   pos;
+} OpenFile;
+static OpenFile g_files[MAX_OPEN_FILES];
+
+static uint32_t alloc_file_handle(FILE *fp) {
+    for (uint32_t i = 0; i < MAX_OPEN_FILES; ++i) {
+        if (!g_files[i].fp && !g_files[i].mem) {
+            g_files[i].fp = fp;
+            g_files[i].mem = NULL;
+            g_files[i].size = 0;
+            g_files[i].pos = 0;
+            return FILE_HANDLE_BASE + i;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+static uint32_t alloc_mem_file_handle(uint8_t *buf, size_t size) {
+    for (uint32_t i = 0; i < MAX_OPEN_FILES; ++i) {
+        if (!g_files[i].fp && !g_files[i].mem) {
+            g_files[i].fp = NULL;
+            g_files[i].mem = buf;
+            g_files[i].size = size;
+            g_files[i].pos = 0;
+            return FILE_HANDLE_BASE + i;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+static OpenFile *get_open_file(uint32_t h) {
+    if (h >= FILE_HANDLE_BASE && h < FILE_HANDLE_BASE + MAX_OPEN_FILES) {
+        OpenFile *of = &g_files[h - FILE_HANDLE_BASE];
+        if (of->fp || of->mem) return of;
+    }
+    return NULL;
+}
+FILE *recomp_get_file_by_handle(uint32_t h) {
+    OpenFile *of = get_open_file(h);
+    return of ? of->fp : NULL;
+}
+extern int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name);
+
+/* Pad 640x480 paletted TGA (box01.tga) to centered 854x480 for 16:9 widescreen */
+static uint8_t *try_pad_splash_tga_16_9(FILE *fp, size_t *out_size) {
+    if (fseek(fp, 0, SEEK_END) != 0) return NULL;
+    long fsz = ftell(fp);
+    if (fsz < 18 + 768 + 640 * 480) { fseek(fp, 0, SEEK_SET); return NULL; }
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    if (!raw) return NULL;
+    if (fread(raw, 1, (size_t)fsz, fp) != (size_t)fsz) {
+        free(raw);
+        fseek(fp, 0, SEEK_SET);
+        return NULL;
+    }
+    uint16_t w = (uint16_t)(raw[12] | (raw[13] << 8));
+    uint16_t h = (uint16_t)(raw[14] | (raw[15] << 8));
+    if (raw[0] != 0 || raw[1] != 1 || raw[2] != 1 || raw[7] != 24 || raw[16] != 8 || w != 640 || h != 480) {
+        free(raw);
+        fseek(fp, 0, SEEK_SET);
+        return NULL;
+    }
+    const size_t new_w = 854, new_h = 480, x_off = (new_w - 640) / 2;
+    const size_t hdr_pal = 18 + 256 * 3;
+    const size_t new_sz = hdr_pal + new_w * new_h;
+    uint8_t *dst = (uint8_t *)calloc(1, new_sz);
+    if (!dst) { free(raw); fseek(fp, 0, SEEK_SET); return NULL; }
+    memcpy(dst, raw, hdr_pal);
+    dst[12] = (uint8_t)(new_w & 0xFF);
+    dst[13] = (uint8_t)((new_w >> 8) & 0xFF);
+    for (size_t y = 0; y < new_h; ++y) {
+        memcpy(dst + hdr_pal + y * new_w + x_off, raw + hdr_pal + y * 640, 640);
+    }
+    free(raw);
+    *out_size = new_sz;
+    return dst;
+}
+
+/* FindFirstFile handle table: 0x31000001.. */
+#define MAX_FIND_HANDLES 32
+#define FIND_HANDLE_BASE 0x31000001u
+typedef struct FindState {
+    DIR *dir;
+    char pattern[128];
+} FindState;
+static FindState g_finds[MAX_FIND_HANDLES];
+
+static int wildcard_match(const char *pat, const char *str) {
+    while (*pat) {
+        if (*pat == '*') {
+            pat++;
+            if (!*pat) return 1;
+            while (*str) {
+                if (wildcard_match(pat, str)) return 1;
+                str++;
+            }
+            return 0;
+        } else if (*pat == '?' || tolower((unsigned char)*pat) == tolower((unsigned char)*str)) {
+            if (!*str) return 0;
+            pat++;
+            str++;
+        } else {
+            return 0;
+        }
+    }
+    return *str == '\0';
+}
+
+/* Dynamic DLL handle table: 0x40000001.. */
+#define MAX_DLL_HANDLES 32
+#define DLL_HANDLE_BASE 0x40000001u
+static char g_dll_names[MAX_DLL_HANDLES][64];
+static uint32_t g_dll_count = 0;
+
+/* Registered window proc */
+static uint32_t g_wndproc_va = 0;
+static uint32_t g_hwnd = 0x50000001u;
+static uint32_t g_peek_count = 0;
+
+static void ensure_process_strings(RecompCpu *cpu) {
+    if (g_cmdline_va == 0) {
+        const char *cmd = "\"StarCraft.exe\"";
+        g_cmdline_va = recomp_heap_alloc(cpu, (uint32_t)strlen(cmd) + 1u, 1);
+        memcpy(cpu->mem + g_cmdline_va, cmd, strlen(cmd) + 1u);
+    }
+    if (g_env_a_va == 0) {
+        const char env[] = "PATH=C:\\StarCraft\0\0";
+        g_env_a_va = recomp_heap_alloc(cpu, (uint32_t)sizeof(env), 1);
+        memcpy(cpu->mem + g_env_a_va, env, sizeof(env));
+    }
+    if (g_env_w_va == 0) {
+        const char env[] = "PATH=C:\\StarCraft";
+        g_env_w_va = recomp_heap_alloc(cpu, (uint32_t)(sizeof(env) + 2) * 2u, 1);
+        for (size_t i = 0; i < sizeof(env); ++i) {
+            mem_w16(cpu, g_env_w_va + (uint32_t)i * 2u, (uint16_t)(uint8_t)env[i]);
+        }
+    }
+}
+
+void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
+    const char *dll = recomp_import_dll(idx);
+    const char *name = recomp_import_name(idx);
+
+    ensure_process_strings(cpu);
+
+    /* ---- DirectDraw / DirectInput / COM ---- */
+    if (strcmp(name, "DirectDrawEnumerateA") == 0) {
+        uint32_t r = recomp_ddraw_enumerate_a(cpu, arg32(cpu, 0), arg32(cpu, 1));
+        stdcall_ret(cpu, 2, r);
+        return;
+    }
+    if (strcmp(name, "DirectDrawEnumerateExA") == 0) {
+        uint32_t r = recomp_ddraw_enumerate_ex_a(cpu, arg32(cpu, 0), arg32(cpu, 1), arg32(cpu, 2));
+        stdcall_ret(cpu, 3, r);
+        return;
+    }
+    if (strcmp(name, "DirectDrawCreate") == 0) {
+        uint32_t r = recomp_ddraw_create_ex(cpu, arg32(cpu, 0), arg32(cpu, 1), 0, arg32(cpu, 2));
+        stdcall_ret(cpu, 3, r);
+        return;
+    }
+    if (strcmp(name, "DirectDrawCreateEx") == 0) {
+        uint32_t r = recomp_ddraw_create_ex(cpu, arg32(cpu, 0), arg32(cpu, 1), arg32(cpu, 2), arg32(cpu, 3));
+        stdcall_ret(cpu, 4, r);
+        return;
+    }
+    if (strcmp(name, "DirectInputCreateA") == 0) {
+        uint32_t r = recomp_dinput_create_ex(cpu, arg32(cpu, 0), arg32(cpu, 1), 0, arg32(cpu, 2), arg32(cpu, 3));
+        stdcall_ret(cpu, 4, r);
+        return;
+    }
+    if (strcmp(name, "DirectInputCreateEx") == 0) {
+        uint32_t r = recomp_dinput_create_ex(cpu, arg32(cpu, 0), arg32(cpu, 1), arg32(cpu, 2), arg32(cpu, 3), arg32(cpu, 4));
+        stdcall_ret(cpu, 5, r);
+        return;
+    }
+    if (strcmp(name, "CoCreateInstance") == 0) {
+        uint32_t r = recomp_co_create_instance(cpu, arg32(cpu, 0), arg32(cpu, 1), arg32(cpu, 2), arg32(cpu, 3), arg32(cpu, 4));
+        stdcall_ret(cpu, 5, r);
+        return;
+    }
+
+    /* ---- KERNEL32 CRT / process / memory ---- */
+    if (strcmp(name, "GetVersion") == 0) { stdcall_ret(cpu, 0, 0x08930005u); return; }
+    if (strcmp(name, "GetVersionExA") == 0) {
+        uint32_t ptr = arg32(cpu, 0);
+        if (ptr) {
+            mem_w32(cpu, ptr + 4, 5); mem_w32(cpu, ptr + 8, 0);
+            mem_w32(cpu, ptr + 12, 2195); mem_w32(cpu, ptr + 16, 2);
+            mem_w8(cpu, ptr + 20, 0);
+        }
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+    if (strcmp(name, "HeapCreate") == 0) { stdcall_ret(cpu, 3, 0x10000001u); return; }
+    if (strcmp(name, "HeapDestroy") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "HeapAlloc") == 0) {
+        uint32_t p = recomp_heap_alloc(cpu, arg32(cpu, 2), (arg32(cpu, 1) & 8u) != 0);
+        stdcall_ret(cpu, 3, p);
+        return;
+    }
+    if (strcmp(name, "HeapReAlloc") == 0) {
+        uint32_t oldp = arg32(cpu, 2), bytes = arg32(cpu, 3);
+        uint32_t old_sz = oldp ? recomp_heap_size(cpu, oldp) : 0u;
+        uint32_t newp = recomp_heap_alloc(cpu, bytes, (arg32(cpu, 1) & 8u) != 0);
+        if (oldp && newp && bytes) {
+            uint32_t copy_sz = (old_sz && old_sz < bytes) ? old_sz : bytes;
+            memcpy(cpu->mem + newp, cpu->mem + oldp, copy_sz);
+            recomp_heap_free(cpu, oldp);
+        }
+        stdcall_ret(cpu, 4, newp);
+        return;
+    }
+    if (strcmp(name, "HeapFree") == 0) {
+        recomp_heap_free(cpu, arg32(cpu, 2));
+        stdcall_ret(cpu, 3, 1);
+        return;
+    }
+    if (strcmp(name, "HeapSize") == 0) {
+        uint32_t sz = recomp_heap_size(cpu, arg32(cpu, 2));
+        stdcall_ret(cpu, 3, sz ? sz : 4096u);
+        return;
+    }
+    if (strcmp(name, "VirtualAlloc") == 0) {
+        uint32_t p = recomp_heap_alloc(cpu, arg32(cpu, 1), 1);
+        stdcall_ret(cpu, 4, p);
+        return;
+    }
+    if (strcmp(name, "VirtualFree") == 0) {
+        recomp_heap_free(cpu, arg32(cpu, 0));
+        stdcall_ret(cpu, 3, 1);
+        return;
+    }
+    if (strcmp(name, "VirtualProtect") == 0) {
+        uint32_t oldp = arg32(cpu, 3);
+        if (oldp) mem_w32(cpu, oldp, 0x40u);
+        stdcall_ret(cpu, 4, 1);
+        return;
+    }
+    if (strcmp(name, "GlobalAlloc") == 0) {
+        uint32_t p = recomp_heap_alloc(cpu, arg32(cpu, 1), (arg32(cpu, 0) & 0x40u) != 0);
+        stdcall_ret(cpu, 2, p);
+        return;
+    }
+    if (strcmp(name, "GlobalLock") == 0) { stdcall_ret(cpu, 1, arg32(cpu, 0)); return; }
+    if (strcmp(name, "GlobalUnlock") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "GetStartupInfoA") == 0) {
+        uint32_t ptr = arg32(cpu, 0);
+        if (ptr) { memset(cpu->mem + ptr, 0, 68); mem_w32(cpu, ptr, 68); }
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "GetCommandLineA") == 0) { stdcall_ret(cpu, 0, g_cmdline_va); return; }
+    if (strcmp(name, "GetEnvironmentStrings") == 0 || strcmp(name, "GetEnvironmentStringsA") == 0) {
+        stdcall_ret(cpu, 0, g_env_a_va); return;
+    }
+    if (strcmp(name, "GetEnvironmentStringsW") == 0) { stdcall_ret(cpu, 0, g_env_w_va); return; }
+    if (strcmp(name, "FreeEnvironmentStringsA") == 0 || strcmp(name, "FreeEnvironmentStringsW") == 0) {
+        stdcall_ret(cpu, 1, 1); return;
+    }
+    if (strcmp(name, "GetModuleHandleA") == 0) {
+        stdcall_ret(cpu, 1, 0x00400000u);
+        return;
+    }
+    if (strcmp(name, "GetModuleFileNameA") == 0) {
+        uint32_t buf = arg32(cpu, 1), sz = arg32(cpu, 2);
+        const char *path = "C:\\StarCraft\\StarCraft.exe";
+        uint32_t len = (uint32_t)strlen(path);
+        uint32_t n = (buf && sz > 0) ? (len < sz - 1u ? len : sz - 1u) : 0u;
+        if (n) { memcpy(cpu->mem + buf, path, n); cpu->mem[buf + n] = 0; }
+        stdcall_ret(cpu, 3, n);
+        return;
+    }
+    if (strcmp(name, "GetCurrentDirectoryA") == 0) {
+        uint32_t sz = arg32(cpu, 0), buf = arg32(cpu, 1);
+        uint32_t len = (uint32_t)strlen(g_cur_dir);
+        if (buf && sz > len) {
+            memcpy(cpu->mem + buf, g_cur_dir, len + 1u);
+            stdcall_ret(cpu, 2, len);
+        } else {
+            stdcall_ret(cpu, 2, len + 1u);
+        }
+        return;
+    }
+    if (strcmp(name, "SetCurrentDirectoryA") == 0) {
+        uint32_t p = arg32(cpu, 0);
+        if (p) snprintf(g_cur_dir, sizeof(g_cur_dir), "%s", (const char *)(cpu->mem + p));
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+    if (strcmp(name, "SetEnvironmentVariableA") == 0) { stdcall_ret(cpu, 2, 1); return; }
+    if (strcmp(name, "IsBadReadPtr") == 0 || strcmp(name, "IsBadWritePtr") == 0) { stdcall_ret(cpu, 2, 0); return; }
+    if (strcmp(name, "IsBadCodePtr") == 0) { stdcall_ret(cpu, 1, 0); return; }
+    if (strcmp(name, "WaitForSingleObject") == 0) { stdcall_ret(cpu, 2, 0); return; }
+    if (strcmp(name, "FileTimeToLocalFileTime") == 0) {
+        uint32_t s = arg32(cpu, 0), d = arg32(cpu, 1);
+        if (s && d) mem_w64(cpu, d, mem_r64(cpu, s));
+        stdcall_ret(cpu, 2, 1); return;
+    }
+    if (strcmp(name, "FileTimeToSystemTime") == 0) {
+        uint32_t d = arg32(cpu, 1);
+        if (d) { memset(cpu->mem + d, 0, 16); mem_w16(cpu, d, 2000); mem_w16(cpu, d + 2, 3); mem_w16(cpu, d + 6, 31); }
+        stdcall_ret(cpu, 2, 1); return;
+    }
+    if (strcmp(name, "CompareStringA") == 0) {
+        uint32_t s1 = arg32(cpu, 2), s2 = arg32(cpu, 4);
+        int c = (s1 && s2) ? strcasecmp((const char *)(cpu->mem + s1), (const char *)(cpu->mem + s2)) : 0;
+        stdcall_ret(cpu, 6, c < 0 ? 1u : (c > 0 ? 3u : 2u));
+        return;
+    }
+    if (strcmp(name, "CompareStringW") == 0) { stdcall_ret(cpu, 6, 2); return; }
+    if (strcmp(name, "CreateProcessA") == 0) {
+        uint32_t app = arg32(cpu, 0), cmd = arg32(cpu, 1);
+        fprintf(stderr, "[win32] CreateProcessA(app=\"%s\", cmd=\"%s\") -> 0 (skipped)\n",
+                app ? (const char *)(cpu->mem + app) : "",
+                cmd ? (const char *)(cpu->mem + cmd) : "");
+        stdcall_ret(cpu, 10, 0);
+        return;
+    }
+    if (strcmp(name, "GetExitCodeProcess") == 0) {
+        uint32_t p = arg32(cpu, 1);
+        if (p) mem_w32(cpu, p, 0);
+        stdcall_ret(cpu, 2, 1);
+        return;
+    }
+    if (strcmp(name, "GetFullPathNameA") == 0) {
+        uint32_t fn = arg32(cpu, 0), sz = arg32(cpu, 1), buf = arg32(cpu, 2), fpart = arg32(cpu, 3);
+        const char *s = fn ? (const char *)(cpu->mem + fn) : "";
+        char full[512];
+        if (s[0] && s[1] == ':') snprintf(full, sizeof(full), "%s", s);
+        else snprintf(full, sizeof(full), "%s\\%s", g_cur_dir, s);
+        uint32_t len = (uint32_t)strlen(full);
+        if (buf && sz > len) {
+            memcpy(cpu->mem + buf, full, len + 1u);
+            if (fpart) {
+                const char *sl = strrchr(full, '\\');
+                mem_w32(cpu, fpart, buf + (uint32_t)(sl ? (sl - full + 1) : 0));
+            }
+        }
+        stdcall_ret(cpu, 4, len);
+        return;
+    }
+    if (strcmp(name, "GetDriveTypeA") == 0) {
+        uint32_t p = arg32(cpu, 0);
+        const char *drv = (p && p < cpu->mem_size) ? (const char *)(cpu->mem + p) : "";
+        uint32_t dt = (drv[0] == 'D' || drv[0] == 'd') ? 5u : 3u; /* D: = DRIVE_CDROM, others = DRIVE_FIXED */
+        fprintf(stderr, "[win32] GetDriveTypeA(\"%s\") -> %u\n", drv, dt);
+        stdcall_ret(cpu, 1, dt);
+        return;
+    }
+    if (strcmp(name, "GetComputerNameA") == 0) {
+        uint32_t buf = arg32(cpu, 0), psz = arg32(cpu, 1);
+        const char *nm = "PS4HOST";
+        if (buf) memcpy(cpu->mem + buf, nm, strlen(nm) + 1);
+        if (psz) mem_w32(cpu, psz, (uint32_t)strlen(nm));
+        stdcall_ret(cpu, 2, 1);
+        return;
+    }
+
+    /* ---- File I/O ---- */
+    if (strcmp(name, "GetFileAttributesA") == 0) {
+        uint32_t fn = arg32(cpu, 0);
+        char path[1024];
+        recomp_resolve_game_path(fn ? (const char *)(cpu->mem + fn) : "", path, sizeof(path), 0);
+        struct stat st;
+        if (stat(path, &st) == 0) {
+            stdcall_ret(cpu, 1, S_ISDIR(st.st_mode) ? 0x10u : 0x80u);
+        } else {
+            g_last_error = 2;
+            stdcall_ret(cpu, 1, 0xFFFFFFFFu);
+        }
+        return;
+    }
+    if (strcmp(name, "CreateFileA") == 0) {
+        uint32_t fn = arg32(cpu, 0);
+        uint32_t access = arg32(cpu, 1);
+        uint32_t disp = arg32(cpu, 4);
+        const char *wname = fn ? (const char *)(cpu->mem + fn) : "";
+        if (!wname[0]) {
+            g_last_error = 2;
+            stdcall_ret(cpu, 7, 0xFFFFFFFFu);
+            return;
+        }
+        /* Skip MVE intro movies by default (set RECOMP_PLAY_MOVIES=1 to attempt) */
+        size_t wlen = strlen(wname);
+        if (!getenv("RECOMP_PLAY_MOVIES") && wlen > 4 && strcasecmp(wname + wlen - 4, ".mve") == 0) {
+            fprintf(stderr, "[fs] Skipping movie \"%s\"\n", wname);
+            g_last_error = 2;
+            stdcall_ret(cpu, 7, 0xFFFFFFFFu);
+            return;
+        }
+        int want_write = (access & 0x40000000u) != 0;
+        char path[1024];
+        recomp_resolve_game_path(wname, path, sizeof(path), want_write);
+        struct stat st;
+        if (!want_write && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            g_last_error = 2;
+            stdcall_ret(cpu, 7, 0xFFFFFFFFu);
+            return;
+        }
+        const char *mode = "rb";
+        if (want_write) {
+            if (disp == 2 || disp == 1) mode = "w+b";
+            else mode = "r+b";
+        }
+        FILE *fp = fopen(path, mode);
+        if (!fp && want_write && disp == 4) fp = fopen(path, "w+b");
+        if (!fp && want_write && disp == 3) {
+            recomp_resolve_game_path(wname, path, sizeof(path), 0);
+            fp = fopen(path, "rb");
+        }
+        if (!fp) {
+            fprintf(stderr, "[fs] CreateFileA(\"%s\") -> NOT FOUND (%s)\n", wname, path);
+            g_last_error = 2;
+            stdcall_ret(cpu, 7, 0xFFFFFFFFu);
+            return;
+        }
+        uint32_t h;
+        if (!want_write && wlen >= 9 && strcasecmp(wname + wlen - 9, "box01.tga") == 0) {
+            size_t padded_sz = 0;
+            uint8_t *padded = try_pad_splash_tga_16_9(fp, &padded_sz);
+            if (padded) {
+                fclose(fp);
+                h = alloc_mem_file_handle(padded, padded_sz);
+                fprintf(stderr, "[fs] CreateFileA(\"%s\") -> 0x%08x (padded 854x480 16:9)\n", wname, h);
+                g_last_error = 0;
+                stdcall_ret(cpu, 7, h);
+                return;
+            }
+        }
+        h = alloc_file_handle(fp);
+        fprintf(stderr, "[fs] CreateFileA(\"%s\") -> 0x%08x (%s)\n", wname, h, path);
+        g_last_error = 0;
+        stdcall_ret(cpu, 7, h);
+        return;
+    }
+    if (strcmp(name, "ReadFile") == 0) {
+        uint32_t h = arg32(cpu, 0), buf = arg32(cpu, 1), nbytes = arg32(cpu, 2), pout = arg32(cpu, 3);
+        OpenFile *of = get_open_file(h);
+        if (!of) { stdcall_ret(cpu, 5, 0); return; }
+        size_t got = 0;
+        if (of->mem) {
+            size_t avail = (of->pos < of->size) ? (of->size - of->pos) : 0;
+            got = (nbytes < avail) ? nbytes : avail;
+            if (got > 0) {
+                memcpy(cpu->mem + buf, of->mem + of->pos, got);
+                of->pos += got;
+            }
+        } else {
+            got = fread(cpu->mem + buf, 1, nbytes, of->fp);
+        }
+        if (pout) mem_w32(cpu, pout, (uint32_t)got);
+        stdcall_ret(cpu, 5, 1);
+        return;
+    }
+    if (strcmp(name, "WriteFile") == 0) {
+        uint32_t h = arg32(cpu, 0), buf = arg32(cpu, 1), nbytes = arg32(cpu, 2), pout = arg32(cpu, 3);
+        OpenFile *of = get_open_file(h);
+        if (!of || !of->fp) {
+            /* Stdout/stderr handle */
+            if (pout) mem_w32(cpu, pout, nbytes);
+            stdcall_ret(cpu, 5, 1);
+            return;
+        }
+        size_t put = fwrite(cpu->mem + buf, 1, nbytes, of->fp);
+        if (pout) mem_w32(cpu, pout, (uint32_t)put);
+        stdcall_ret(cpu, 5, 1);
+        return;
+    }
+    if (strcmp(name, "SetFilePointer") == 0) {
+        uint32_t h = arg32(cpu, 0);
+        int32_t dist = (int32_t)arg32(cpu, 1);
+        uint32_t method = arg32(cpu, 3);
+        OpenFile *of = get_open_file(h);
+        if (!of) { stdcall_ret(cpu, 4, 0xFFFFFFFFu); return; }
+        if (of->mem) {
+            int64_t base = (method == 1) ? (int64_t)of->pos : (method == 2 ? (int64_t)of->size : 0);
+            int64_t np = base + (int64_t)dist;
+            if (np < 0) np = 0;
+            if ((size_t)np > of->size) np = (int64_t)of->size;
+            of->pos = (size_t)np;
+            stdcall_ret(cpu, 4, (uint32_t)of->pos);
+            return;
+        }
+        int whence = (method == 1) ? SEEK_CUR : (method == 2 ? SEEK_END : SEEK_SET);
+        fseek(of->fp, dist, whence);
+        long pos = ftell(of->fp);
+        stdcall_ret(cpu, 4, (uint32_t)pos);
+        return;
+    }
+    if (strcmp(name, "FlushFileBuffers") == 0) {
+        OpenFile *of = get_open_file(arg32(cpu, 0));
+        if (of && of->fp) fflush(of->fp);
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+    if (strcmp(name, "SetEndOfFile") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "DeleteFileA") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "CloseHandle") == 0) {
+        uint32_t h = arg32(cpu, 0);
+        if (h >= FILE_HANDLE_BASE && h < FILE_HANDLE_BASE + MAX_OPEN_FILES) {
+            uint32_t i = h - FILE_HANDLE_BASE;
+            if (g_files[i].fp) { fclose(g_files[i].fp); g_files[i].fp = NULL; }
+            if (g_files[i].mem) { free(g_files[i].mem); g_files[i].mem = NULL; g_files[i].size = 0; g_files[i].pos = 0; }
+        }
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+    if (strcmp(name, "FindFirstFileA") == 0) {
+        uint32_t p = arg32(cpu, 0), data_va = arg32(cpu, 1);
+        const char *pat = p ? (const char *)(cpu->mem + p) : "*";
+        char dir_part[512] = "";
+        const char *file_pat = pat;
+        const char *sl = strrchr(pat, '\\');
+        if (!sl) sl = strrchr(pat, '/');
+        if (sl) {
+            size_t dl = (size_t)(sl - pat);
+            if (dl >= sizeof(dir_part)) dl = sizeof(dir_part) - 1;
+            memcpy(dir_part, pat, dl); dir_part[dl] = 0;
+            file_pat = sl + 1;
+        }
+        char resolved_dir[1024];
+        recomp_resolve_game_path(dir_part, resolved_dir, sizeof(resolved_dir), 0);
+        DIR *d = opendir(resolved_dir);
+        if (!d) { g_last_error = 2; stdcall_ret(cpu, 2, 0xFFFFFFFFu); return; }
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            if (wildcard_match(file_pat, ent->d_name)) {
+                uint32_t slot = 0;
+                while (slot < MAX_FIND_HANDLES && g_finds[slot].dir != NULL) slot++;
+                if (slot == MAX_FIND_HANDLES) { closedir(d); stdcall_ret(cpu, 2, 0xFFFFFFFFu); return; }
+                g_finds[slot].dir = d;
+                snprintf(g_finds[slot].pattern, sizeof(g_finds[slot].pattern), "%s", file_pat);
+                if (data_va) {
+                    memset(cpu->mem + data_va, 0, 320);
+                    mem_w32(cpu, data_va, 0x80u);
+                    snprintf((char *)(cpu->mem + data_va + 44), 260, "%s", ent->d_name);
+                }
+                stdcall_ret(cpu, 2, FIND_HANDLE_BASE + slot);
+                return;
+            }
+        }
+        closedir(d);
+        g_last_error = 18;
+        stdcall_ret(cpu, 2, 0xFFFFFFFFu);
+        return;
+    }
+    if (strcmp(name, "FindNextFileA") == 0) {
+        uint32_t h = arg32(cpu, 0), data_va = arg32(cpu, 1);
+        if (h < FIND_HANDLE_BASE || h >= FIND_HANDLE_BASE + MAX_FIND_HANDLES) { stdcall_ret(cpu, 2, 0); return; }
+        FindState *fs = &g_finds[h - FIND_HANDLE_BASE];
+        if (!fs->dir) { stdcall_ret(cpu, 2, 0); return; }
+        struct dirent *ent;
+        while ((ent = readdir(fs->dir)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            if (wildcard_match(fs->pattern, ent->d_name)) {
+                if (data_va) {
+                    memset(cpu->mem + data_va, 0, 320);
+                    mem_w32(cpu, data_va, 0x80u);
+                    snprintf((char *)(cpu->mem + data_va + 44), 260, "%s", ent->d_name);
+                }
+                stdcall_ret(cpu, 2, 1);
+                return;
+            }
+        }
+        stdcall_ret(cpu, 2, 0);
+        return;
+    }
+    if (strcmp(name, "FindClose") == 0) {
+        uint32_t h = arg32(cpu, 0);
+        if (h >= FIND_HANDLE_BASE && h < FIND_HANDLE_BASE + MAX_FIND_HANDLES) {
+            FindState *fs = &g_finds[h - FIND_HANDLE_BASE];
+            if (fs->dir) { closedir(fs->dir); fs->dir = NULL; }
+        }
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+
+    /* ---- Dynamic DLL loading (a3dapi.dll / audiere.dll) ---- */
+    if (strcmp(name, "LoadLibraryA") == 0) {
+        uint32_t p = arg32(cpu, 0);
+        const char *dname = p ? (const char *)(cpu->mem + p) : "";
+        uint32_t loaded_base = recomp_find_module_base(dname);
+        if (loaded_base != 0) {
+            fprintf(stderr, "[win32] LoadLibraryA(\"%s\") -> loaded PE 0x%08x\n", dname, loaded_base);
+            stdcall_ret(cpu, 1, loaded_base);
+            return;
+        }
+        fprintf(stderr, "[win32] LoadLibraryA(\"%s\")\n", dname);
+        if (g_dll_count < MAX_DLL_HANDLES) {
+            uint32_t id = g_dll_count++;
+            snprintf(g_dll_names[id], sizeof(g_dll_names[id]), "%s", dname);
+            stdcall_ret(cpu, 1, DLL_HANDLE_BASE + id);
+        } else {
+            stdcall_ret(cpu, 1, 0);
+        }
+        return;
+    }
+    if (strcmp(name, "FreeLibrary") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "GetProcAddress") == 0) {
+        uint32_t hmod = arg32(cpu, 0), pname = arg32(cpu, 1);
+        const char *dname = "DYNAMIC";
+        if (hmod >= DLL_HANDLE_BASE && hmod < DLL_HANDLE_BASE + g_dll_count) {
+            dname = g_dll_names[hmod - DLL_HANDLE_BASE];
+        }
+        const char *fn = (pname > 0xFFFFu) ? (const char *)(cpu->mem + pname) : "ORD";
+        fprintf(stderr, "[win32] GetProcAddress(%s, \"%s\")\n", dname, fn);
+        int didx = recomp_register_dynamic_import(dname, fn);
+        stdcall_ret(cpu, 2, (didx >= 0) ? (RECOMP_IAT_TRAMPOLINE_BASE + (uint32_t)didx * 4u) : 0u);
+        return;
+    }
+
+    /* ---- Time & Locale ---- */
+    if (strcmp(name, "timeGetTime") == 0) {
+        stdcall_ret(cpu, 0, hal_get_time_ms());
+        return;
+    }
+    if (strcmp(name, "QueryPerformanceFrequency") == 0) {
+        uint32_t ptr = arg32(cpu, 0);
+        if (ptr) mem_w64(cpu, ptr, 1000000ull);
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+    if (strcmp(name, "QueryPerformanceCounter") == 0) {
+        uint32_t ptr = arg32(cpu, 0);
+        if (ptr) mem_w64(cpu, ptr, (uint64_t)hal_get_time_ms() * 1000ull);
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+    if (strcmp(name, "GetLocalTime") == 0 || strcmp(name, "GetSystemTime") == 0) {
+        uint32_t ptr = arg32(cpu, 0);
+        if (ptr) {
+            memset(cpu->mem + ptr, 0, 16);
+            mem_w16(cpu, ptr + 0, 2000); mem_w16(cpu, ptr + 2, 3); mem_w16(cpu, ptr + 6, 31);
+        }
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "GetTimeZoneInformation") == 0) {
+        uint32_t ptr = arg32(cpu, 0);
+        if (ptr) memset(cpu->mem + ptr, 0, 172);
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "GetStdHandle") == 0) { stdcall_ret(cpu, 1, 0x100u + (arg32(cpu, 0) & 0xFFu)); return; }
+    if (strcmp(name, "GetFileType") == 0) { stdcall_ret(cpu, 1, 2); return; }
+    if (strcmp(name, "SetHandleCount") == 0) { stdcall_ret(cpu, 1, arg32(cpu, 0)); return; }
+    if (strcmp(name, "GetACP") == 0 || strcmp(name, "GetOEMCP") == 0) { stdcall_ret(cpu, 0, 1252); return; }
+    if (strcmp(name, "GetCPInfo") == 0) {
+        uint32_t ptr = arg32(cpu, 1);
+        if (ptr) { memset(cpu->mem + ptr, 0, 20); mem_w32(cpu, ptr, 1); mem_w8(cpu, ptr + 4, '?'); }
+        stdcall_ret(cpu, 2, 1);
+        return;
+    }
+    if (strcmp(name, "WideCharToMultiByte") == 0) {
+        uint32_t src = arg32(cpu, 2), dst = arg32(cpu, 4);
+        int32_t srclen = (int32_t)arg32(cpu, 3), dstlen = (int32_t)arg32(cpu, 5);
+        int32_t count = 0;
+        if (srclen < 0) { while (mem_r16(cpu, src + (uint32_t)count * 2u) != 0) count++; count++; }
+        else count = srclen;
+        if (dst == 0 || dstlen == 0) { stdcall_ret(cpu, 8, (uint32_t)count); return; }
+        int32_t n = (count < dstlen) ? count : dstlen;
+        for (int32_t i = 0; i < n; ++i) {
+            uint16_t ch = mem_r16(cpu, src + (uint32_t)i * 2u);
+            mem_w8(cpu, dst + (uint32_t)i, (uint8_t)(ch < 256 ? ch : '?'));
+        }
+        stdcall_ret(cpu, 8, (uint32_t)n);
+        return;
+    }
+    if (strcmp(name, "MultiByteToWideChar") == 0) {
+        uint32_t src = arg32(cpu, 2), dst = arg32(cpu, 4);
+        int32_t srclen = (int32_t)arg32(cpu, 3), dstlen = (int32_t)arg32(cpu, 5);
+        int32_t count = (srclen < 0) ? (int32_t)strlen((const char *)(cpu->mem + src)) + 1 : srclen;
+        if (dst == 0 || dstlen == 0) { stdcall_ret(cpu, 6, (uint32_t)count); return; }
+        int32_t n = (count < dstlen) ? count : dstlen;
+        for (int32_t i = 0; i < n; ++i) mem_w16(cpu, dst + (uint32_t)i * 2u, (uint16_t)mem_r8(cpu, src + (uint32_t)i));
+        stdcall_ret(cpu, 6, (uint32_t)n);
+        return;
+    }
+    if (strcmp(name, "GetStringTypeA") == 0) { stdcall_ret(cpu, 5, 1); return; }
+    if (strcmp(name, "GetStringTypeW") == 0) { stdcall_ret(cpu, 4, 1); return; }
+    if (strcmp(name, "LCMapStringW") == 0 || strcmp(name, "LCMapStringA") == 0) { stdcall_ret(cpu, 6, 0); return; }
+    if (strcmp(name, "GetLastError") == 0) { stdcall_ret(cpu, 0, g_last_error); return; }
+    if (strcmp(name, "SetLastError") == 0) { g_last_error = arg32(cpu, 0); stdcall_ret(cpu, 1, 0); return; }
+    if (strcmp(name, "SetUnhandledExceptionFilter") == 0) { stdcall_ret(cpu, 1, 0); return; }
+    if (strcmp(name, "OutputDebugStringA") == 0) {
+        uint32_t s = arg32(cpu, 0);
+        if (s) fprintf(stderr, "[OutputDebugStringA] %s", (const char *)(cpu->mem + s));
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "ExitProcess") == 0) {
+        fprintf(stderr, "[win32] ExitProcess(%u)\n", arg32(cpu, 0));
+        cpu->halted = 1; cpu->exit_code = arg32(cpu, 0);
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "GetCurrentProcess") == 0) { stdcall_ret(cpu, 0, 0xFFFFFFFFu); return; }
+    if (strcmp(name, "SetPriorityClass") == 0) { stdcall_ret(cpu, 2, 1); return; }
+    if (strcmp(name, "CreateMutexA") == 0) { g_last_error = 0; stdcall_ret(cpu, 3, 0x20000001u); return; }
+    if (strcmp(name, "ReleaseMutex") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "GlobalMemoryStatus") == 0) {
+        uint32_t ptr = arg32(cpu, 0);
+        if (ptr) {
+            memset(cpu->mem + ptr, 0, 32);
+            mem_w32(cpu, ptr + 0, 32); mem_w32(cpu, ptr + 4, 25);
+            mem_w32(cpu, ptr + 8, 512u << 20); mem_w32(cpu, ptr + 12, 384u << 20);
+            mem_w32(cpu, ptr + 16, 512u << 20); mem_w32(cpu, ptr + 20, 384u << 20);
+            mem_w32(cpu, ptr + 24, 512u << 20); mem_w32(cpu, ptr + 28, 384u << 20);
+        }
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "CoInitialize") == 0) { stdcall_ret(cpu, 1, 0); return; }
+    if (strcmp(name, "CoUninitialize") == 0) { stdcall_ret(cpu, 0, 0); return; }
+    if (strcmp(name, "RegOpenKeyExA") == 0) { stdcall_ret(cpu, 5, 2); return; }
+    if (strcmp(name, "RegQueryValueExA") == 0) { stdcall_ret(cpu, 6, 2); return; }
+    if (strcmp(name, "RegCloseKey") == 0) { stdcall_ret(cpu, 1, 0); return; }
+    if (strcmp(name, "lstrcpyA") == 0) {
+        uint32_t d = arg32(cpu, 0), s = arg32(cpu, 1);
+        if (d && s) strcpy((char *)(cpu->mem + d), (const char *)(cpu->mem + s));
+        stdcall_ret(cpu, 2, d); return;
+    }
+    if (strcmp(name, "lstrcatA") == 0) {
+        uint32_t d = arg32(cpu, 0), s = arg32(cpu, 1);
+        if (d && s) strcat((char *)(cpu->mem + d), (const char *)(cpu->mem + s));
+        stdcall_ret(cpu, 2, d); return;
+    }
+    if (strcmp(name, "lstrlenA") == 0) {
+        uint32_t s = arg32(cpu, 0);
+        stdcall_ret(cpu, 1, s ? (uint32_t)strlen((const char *)(cpu->mem + s)) : 0u); return;
+    }
+
+    /* ---- USER32 / GDI32 / WINMM ---- */
+    if (strcmp(name, "DialogBoxParamA") == 0) {
+        /* GOG launcher dialog writes chosen resolution to 0x00819014 / 0x00819018 */
+        mem_w32(cpu, 0x00819014u, 854u);
+        mem_w32(cpu, 0x00819018u, 480u);
+        stdcall_ret(cpu, 5, 1);
+        return;
+    }
+    if (strcmp(name, "LoadIconA") == 0) { stdcall_ret(cpu, 2, 0x60000001u); return; }
+    if (strcmp(name, "LoadImageA") == 0) { stdcall_ret(cpu, 6, 0x60000002u); return; }
+    if (strcmp(name, "LoadAcceleratorsA") == 0) { stdcall_ret(cpu, 2, 0x60000003u); return; }
+    if (strcmp(name, "GetStockObject") == 0) { stdcall_ret(cpu, 1, 0x60000004u); return; }
+    if (strcmp(name, "DeleteObject") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "GetSystemMetrics") == 0) {
+        uint32_t m = arg32(cpu, 0);
+        uint32_t v = (m == 0) ? 1024u : (m == 1 ? 768u : 0u);
+        stdcall_ret(cpu, 1, v);
+        return;
+    }
+    if (strcmp(name, "RegisterClassA") == 0) {
+        uint32_t wc = arg32(cpu, 0);
+        if (wc) g_wndproc_va = mem_r32(cpu, wc + 4);
+        fprintf(stderr, "[win32] RegisterClassA(wndproc=0x%08x)\n", g_wndproc_va);
+        stdcall_ret(cpu, 1, 1);
+        return;
+    }
+    if (strcmp(name, "CreateWindowExA") == 0) {
+        uint32_t title = arg32(cpu, 2);
+        fprintf(stderr, "[win32] CreateWindowExA(\"%s\") -> 0x%08x\n",
+                title ? (const char *)(cpu->mem + title) : "", g_hwnd);
+        stdcall_ret(cpu, 12, g_hwnd);
+        return;
+    }
+    if (strcmp(name, "DestroyWindow") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "UpdateWindow") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "SetFocus") == 0) { stdcall_ret(cpu, 1, g_hwnd); return; }
+    if (strcmp(name, "SetCursor") == 0) { stdcall_ret(cpu, 1, 0); return; }
+    if (strcmp(name, "SetWindowPos") == 0) { stdcall_ret(cpu, 7, 1); return; }
+    if (strcmp(name, "SetWindowLongA") == 0) { stdcall_ret(cpu, 3, 0); return; }
+    if (strcmp(name, "GetWindowLongA") == 0) { stdcall_ret(cpu, 2, 0); return; }
+    if (strcmp(name, "GetClientRect") == 0 || strcmp(name, "GetWindowRect") == 0) {
+        uint32_t rc = arg32(cpu, 1);
+        if (rc) {
+            mem_w32(cpu, rc + 0, 0); mem_w32(cpu, rc + 4, 0);
+            mem_w32(cpu, rc + 8, 854); mem_w32(cpu, rc + 12, 480);
+        }
+        stdcall_ret(cpu, 2, 1);
+        return;
+    }
+    if (strcmp(name, "ClientToScreen") == 0) { stdcall_ret(cpu, 2, 1); return; }
+    if (strcmp(name, "SetRect") == 0) {
+        uint32_t rc = arg32(cpu, 0);
+        if (rc) {
+            mem_w32(cpu, rc + 0, arg32(cpu, 1)); mem_w32(cpu, rc + 4, arg32(cpu, 2));
+            mem_w32(cpu, rc + 8, arg32(cpu, 3)); mem_w32(cpu, rc + 12, arg32(cpu, 4));
+        }
+        stdcall_ret(cpu, 5, 1);
+        return;
+    }
+    if (strcmp(name, "OffsetRect") == 0) {
+        uint32_t rc = arg32(cpu, 0);
+        int32_t dx = (int32_t)arg32(cpu, 1), dy = (int32_t)arg32(cpu, 2);
+        if (rc) {
+            mem_w32(cpu, rc + 0, (uint32_t)((int32_t)mem_r32(cpu, rc + 0) + dx));
+            mem_w32(cpu, rc + 4, (uint32_t)((int32_t)mem_r32(cpu, rc + 4) + dy));
+            mem_w32(cpu, rc + 8, (uint32_t)((int32_t)mem_r32(cpu, rc + 8) + dx));
+            mem_w32(cpu, rc + 12, (uint32_t)((int32_t)mem_r32(cpu, rc + 12) + dy));
+        }
+        stdcall_ret(cpu, 3, 1);
+        return;
+    }
+    if (strcmp(name, "PeekMessageA") == 0) {
+        uint32_t pmsg = arg32(cpu, 0);
+        uint32_t wremove = arg32(cpu, 4);
+        uint32_t vk = 0; int dn = 0;
+        g_peek_count++;
+        hal_poll_input(NULL);
+        if (pmsg && hal_pop_win32_key(&vk, &dn, (wremove & 1u) != 0)) {
+            memset(cpu->mem + pmsg, 0, 28);
+            mem_w32(cpu, pmsg + 0, g_hwnd);
+            mem_w32(cpu, pmsg + 4, dn ? 0x0100u : 0x0101u); /* WM_KEYDOWN / WM_KEYUP */
+            mem_w32(cpu, pmsg + 8, vk);
+            stdcall_ret(cpu, 5, 1);
+            return;
+        }
+        stdcall_ret(cpu, 5, 0); /* No pending messages */
+        return;
+    }
+    if (strcmp(name, "GetMessageA") == 0) {
+        uint32_t pmsg = arg32(cpu, 0);
+        uint32_t vk = 0; int dn = 0;
+        hal_poll_input(NULL);
+        if (pmsg) {
+            memset(cpu->mem + pmsg, 0, 28);
+            mem_w32(cpu, pmsg + 0, g_hwnd);
+            if (hal_pop_win32_key(&vk, &dn, 1)) {
+                mem_w32(cpu, pmsg + 4, dn ? 0x0100u : 0x0101u);
+                mem_w32(cpu, pmsg + 8, vk);
+            } else {
+                mem_w32(cpu, pmsg + 4, 0x0000u); /* WM_NULL */
+            }
+        }
+        stdcall_ret(cpu, 4, 1);
+        return;
+    }
+    if (strcmp(name, "PostQuitMessage") == 0) {
+        cpu->halted = 1;
+        cpu->exit_code = arg32(cpu, 0);
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "TranslateMessage") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "TranslateAcceleratorA") == 0) { stdcall_ret(cpu, 3, 0); return; }
+    if (strcmp(name, "DispatchMessageA") == 0) {
+        uint32_t pmsg = arg32(cpu, 0);
+        if (pmsg && g_wndproc_va) {
+            uint32_t hwnd = mem_r32(cpu, pmsg + 0);
+            uint32_t msg  = mem_r32(cpu, pmsg + 4);
+            uint32_t wp   = mem_r32(cpu, pmsg + 8);
+            uint32_t lp   = mem_r32(cpu, pmsg + 12);
+            push32(cpu, lp); push32(cpu, wp); push32(cpu, msg); push32(cpu, hwnd);
+            push32(cpu, RECOMP_RETURN_SENTINEL);
+            recomp_call(cpu, g_wndproc_va);
+        }
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "DefWindowProcA") == 0) { stdcall_ret(cpu, 4, 0); return; }
+    if (strcmp(name, "MessageBoxA") == 0) {
+        uint32_t text = arg32(cpu, 1), cap = arg32(cpu, 2), utype = arg32(cpu, 3);
+        fprintf(stderr, "[win32] MessageBoxA(\"%s\", \"%s\")\n",
+                cap ? (const char *)(cpu->mem + cap) : "",
+                text ? (const char *)(cpu->mem + text) : "");
+        stdcall_ret(cpu, 4, ((utype & 0xFu) == 4u) ? 7u : 1u); /* IDNO for MB_YESNO */
+        return;
+    }
+    if (strcmp(name, "SetWindowsHookExA") == 0) { stdcall_ret(cpu, 4, 0x70000001u); return; }
+    if (strcmp(name, "UnhookWindowsHookEx") == 0) { stdcall_ret(cpu, 1, 1); return; }
+    if (strcmp(name, "MapVirtualKeyA") == 0) { stdcall_ret(cpu, 2, arg32(cpu, 0)); return; }
+    if (strcmp(name, "GetKeyNameTextA") == 0) {
+        uint32_t buf = arg32(cpu, 1), sz = arg32(cpu, 2);
+        if (buf && sz > 1) { cpu->mem[buf] = 'K'; cpu->mem[buf + 1] = 0; }
+        stdcall_ret(cpu, 3, 1);
+        return;
+    }
+    if (strcmp(name, "mixerGetNumDevs") == 0) { stdcall_ret(cpu, 0, 0); return; }
+    if (strcmp(name, "mixerOpen") == 0) { stdcall_ret(cpu, 5, 1); return; }
+    if (strcmp(name, "mixerGetDevCapsA") == 0) { stdcall_ret(cpu, 3, 1); return; }
+    if (strcmp(name, "mixerGetLineInfoA") == 0) { stdcall_ret(cpu, 3, 1); return; }
+    if (strcmp(name, "mixerGetLineControlsA") == 0) { stdcall_ret(cpu, 3, 1); return; }
+    if (strcmp(name, "mixerGetControlDetailsA") == 0) { stdcall_ret(cpu, 3, 1); return; }
+    if (strcmp(name, "mixerSetControlDetails") == 0) { stdcall_ret(cpu, 3, 1); return; }
+    if (strcmp(name, "mciSendCommandA") == 0) { stdcall_ret(cpu, 4, 0); return; }
+    if (strcmp(name, "mciGetErrorStringA") == 0) { stdcall_ret(cpu, 3, 1); return; }
+
+    /* ---- Audiere / A3D dynamic imports ---- */
+    if (strcmp(name, "Sleep") == 0) {
+        stdcall_ret(cpu, 1, 0);
+        return;
+    }
+    if (strcmp(name, "wvsprintfA") == 0) {
+        uint32_t dst = arg32(cpu, 0), fmt = arg32(cpu, 1), va = arg32(cpu, 2);
+        const char *f = fmt ? (const char *)(cpu->mem + fmt) : "";
+        char *out = (char *)(cpu->mem + dst);
+        char *o = out;
+        uint32_t ap = va;
+        while (*f) {
+            if (*f == '%' && f[1]) {
+                f++;
+                while (*f == '-' || *f == '+' || *f == '0' || (*f >= '1' && *f <= '9')) f++;
+                if (*f == 's') {
+                    uint32_t sp = mem_r32(cpu, ap); ap += 4;
+                    const char *s = sp ? (const char *)(cpu->mem + sp) : "(null)";
+                    while (*s) *o++ = *s++;
+                } else if (*f == 'd' || *f == 'i') {
+                    int32_t v = (int32_t)mem_r32(cpu, ap); ap += 4;
+                    o += sprintf(o, "%d", v);
+                } else if (*f == 'u') {
+                    uint32_t v = mem_r32(cpu, ap); ap += 4;
+                    o += sprintf(o, "%u", v);
+                } else if (*f == 'x' || *f == 'X') {
+                    uint32_t v = mem_r32(cpu, ap); ap += 4;
+                    o += sprintf(o, (*f == 'X') ? "%X" : "%x", v);
+                } else if (*f == 'c') {
+                    *o++ = (char)mem_r32(cpu, ap); ap += 4;
+                } else {
+                    *o++ = *f;
+                }
+                if (*f) f++;
+            } else {
+                *o++ = *f++;
+            }
+        }
+        *o = '\0';
+        stdcall_ret(cpu, 3, (uint32_t)(o - out));
+        return;
+    }
+    if (strcasecmp(dll, "audiere.dll") == 0) {
+        if (strcmp(name, "_AdrOpenDevice@8") == 0) {
+            stdcall_ret(cpu, 2, recomp_audiere_open_device(cpu, arg32(cpu, 0), arg32(cpu, 1)));
+            return;
+        }
+        if (strcmp(name, "_AdrOpenSampleSource@8") == 0) {
+            stdcall_ret(cpu, 2, recomp_audiere_open_sample_source(cpu, arg32(cpu, 0), arg32(cpu, 1)));
+            return;
+        }
+        if (strcmp(name, "_AdrOpenSound@12") == 0) {
+            stdcall_ret(cpu, 3, recomp_audiere_open_sound(cpu, arg32(cpu, 0), arg32(cpu, 1), arg32(cpu, 2)));
+            return;
+        }
+        int nargs = 0;
+        const char *at = strrchr(name, '@');
+        if (at && at[1] >= '0' && at[1] <= '9') nargs = atoi(at + 1) / 4;
+        fprintf(stderr, "[audiere] stub %s (nargs=%d) -> 0\n", name, nargs);
+        stdcall_ret(cpu, nargs, 0);
+        return;
+    }
+
+    if (recomp_win32_sc_dispatch(cpu, dll, name)) {
+        return;
+    }
+
+    fprintf(stderr, "[win32] UNIMPLEMENTED IMPORT: %s!%s (ret=0x%08x, arg0=0x%08x, arg1=0x%08x)\n",
+            dll, name, mem_r32(cpu, cpu->esp), arg32(cpu, 0), arg32(cpu, 1));
+    cpu->halted = 1;
+    cpu->exit_code = 3;
+}

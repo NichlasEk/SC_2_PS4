@@ -1,0 +1,847 @@
+#include "recomp_cpu.h"
+#include "recomp_hal.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+
+extern int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int for_write);
+extern FILE *recomp_get_file_by_handle(uint32_t h);
+extern uint32_t recomp_get_wndproc(void);
+
+static inline uint32_t sc_arg32(const RecompCpu *cpu, int idx) {
+    return mem_r32(cpu, cpu->esp + 4u + (uint32_t)idx * 4u);
+}
+
+static inline void sc_stdcall_ret(RecompCpu *cpu, int num_args, uint32_t retval) {
+    cpu->eax = retval;
+    cpu->esp += 4u + (uint32_t)num_args * 4u;
+}
+
+static inline void sc_cdecl_ret(RecompCpu *cpu, uint32_t retval) {
+    cpu->eax = retval;
+    cpu->esp += 4u;
+}
+
+/* Simple TLS storage */
+static uint32_t g_tls_slots[64];
+static uint32_t g_tls_next = 1;
+
+/* Simple window property storage (used heavily by storm.dll!) */
+typedef struct WinProp {
+    uint32_t hwnd;
+    char     key[64];
+    uint32_t val;
+    int      used;
+} WinProp;
+#define MAX_WIN_PROPS 128
+static WinProp g_win_props[MAX_WIN_PROPS];
+
+static void format_prop_key(const RecompCpu *cpu, uint32_t key_arg, char *out, size_t out_sz) {
+    if (key_arg <= 0xFFFFu) {
+        snprintf(out, out_sz, "#%u", key_arg);
+    } else if (key_arg < cpu->mem_size) {
+        snprintf(out, out_sz, "%s", (const char *)(cpu->mem + key_arg));
+    } else {
+        out[0] = '\0';
+    }
+}
+
+/* Simple file-mapping table (maps handle -> arena VA) */
+typedef struct FileMapping {
+    uint32_t hfile;
+    uint32_t va;
+    uint32_t size;
+    int      used;
+} FileMapping;
+#define MAX_FILE_MAPPINGS 32
+static FileMapping g_mappings[MAX_FILE_MAPPINGS];
+#define MAPPING_HANDLE_BASE 0x55000000u
+
+/* Minimal sprintf helper for guest varargs */
+static uint32_t sc_vformat(RecompCpu *cpu, uint32_t dst_va, uint32_t fmt_va, uint32_t ap) {
+    if (!dst_va || !fmt_va || dst_va >= cpu->mem_size || fmt_va >= cpu->mem_size) return 0;
+    const char *f = (const char *)(cpu->mem + fmt_va);
+    char *out = (char *)(cpu->mem + dst_va);
+    char *o = out;
+    while (*f) {
+        if (*f == '%' && f[1]) {
+            const char *start = f++;
+            char spec[32];
+            size_t si = 0;
+            spec[si++] = '%';
+            while (*f && strchr("-+ #0123456789.*lhI", *f) && si + 2 < sizeof(spec)) {
+                if (*f == '*') {
+                    int w = (int)mem_r32(cpu, ap); ap += 4;
+                    si += (size_t)snprintf(spec + si, sizeof(spec) - si, "%d", w);
+                    f++;
+                } else {
+                    spec[si++] = *f++;
+                }
+            }
+            char conv = *f ? *f++ : '\0';
+            spec[si++] = conv;
+            spec[si] = '\0';
+            if (conv == '%') {
+                *o++ = '%';
+            } else if (conv == 's') {
+                uint32_t sp = mem_r32(cpu, ap); ap += 4;
+                const char *s = (sp && sp < cpu->mem_size) ? (const char *)(cpu->mem + sp) : "(null)";
+                o += sprintf(o, spec, s);
+            } else if (conv == 'd' || conv == 'i' || conv == 'c') {
+                int32_t v = (int32_t)mem_r32(cpu, ap); ap += 4;
+                o += sprintf(o, spec, v);
+            } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o' || conv == 'p') {
+                uint32_t v = mem_r32(cpu, ap); ap += 4;
+                if (conv == 'p') o += sprintf(o, "%08X", v);
+                else o += sprintf(o, spec, v);
+            } else if (conv == 'f' || conv == 'g' || conv == 'e' || conv == 'G' || conv == 'E') {
+                double v = mem_rf64(cpu, ap); ap += 8;
+                o += sprintf(o, spec, v);
+            } else {
+                (void)start;
+                *o++ = conv;
+            }
+        } else {
+            *o++ = *f++;
+        }
+    }
+    *o = '\0';
+    return (uint32_t)(o - out);
+}
+
+/* Minimal qsort trampoline using guest comparison callback */
+static RecompCpu *g_qsort_cpu = NULL;
+static uint32_t   g_qsort_cmp_va = 0;
+static uint32_t   g_qsort_base_va = 0;
+
+static int sc_qsort_cmp(const void *a, const void *b) {
+    uint32_t va_a = g_qsort_base_va + (uint32_t)((const uint8_t *)a - (g_qsort_cpu->mem + g_qsort_base_va));
+    uint32_t va_b = g_qsort_base_va + (uint32_t)((const uint8_t *)b - (g_qsort_cpu->mem + g_qsort_base_va));
+    push32(g_qsort_cpu, va_b);
+    push32(g_qsort_cpu, va_a);
+    push32(g_qsort_cpu, RECOMP_RETURN_SENTINEL);
+    recomp_call(g_qsort_cpu, g_qsort_cmp_va);
+    g_qsort_cpu->esp += 8u; /* cdecl caller pops 2 args */
+    return (int32_t)g_qsort_cpu->eax;
+}
+
+/* Returns 1 if handled, 0 if not handled */
+int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) {
+    /* ======================================================================
+     * CRTDLL.dll (cdecl!)
+     * ====================================================================== */
+    if (strcasecmp(dll, "CRTDLL.dll") == 0) {
+        if (strcmp(name, "_stricmp") == 0) {
+            uint32_t a = sc_arg32(cpu, 0), b = sc_arg32(cpu, 1);
+            int r = strcasecmp((const char *)(cpu->mem + a), (const char *)(cpu->mem + b));
+            sc_cdecl_ret(cpu, (uint32_t)r);
+            return 1;
+        }
+        if (strcmp(name, "_strnicmp") == 0) {
+            uint32_t a = sc_arg32(cpu, 0), b = sc_arg32(cpu, 1), n = sc_arg32(cpu, 2);
+            int r = strncasecmp((const char *)(cpu->mem + a), (const char *)(cpu->mem + b), n);
+            sc_cdecl_ret(cpu, (uint32_t)r);
+            return 1;
+        }
+        if (strcmp(name, "strncmp") == 0) {
+            uint32_t a = sc_arg32(cpu, 0), b = sc_arg32(cpu, 1), n = sc_arg32(cpu, 2);
+            int r = strncmp((const char *)(cpu->mem + a), (const char *)(cpu->mem + b), n);
+            sc_cdecl_ret(cpu, (uint32_t)r);
+            return 1;
+        }
+        if (strcmp(name, "strstr") == 0) {
+            uint32_t a = sc_arg32(cpu, 0), b = sc_arg32(cpu, 1);
+            const char *hay = (const char *)(cpu->mem + a);
+            const char *p = strstr(hay, (const char *)(cpu->mem + b));
+            sc_cdecl_ret(cpu, p ? (a + (uint32_t)(p - hay)) : 0u);
+            return 1;
+        }
+        if (strcmp(name, "strpbrk") == 0) {
+            uint32_t a = sc_arg32(cpu, 0), b = sc_arg32(cpu, 1);
+            const char *hay = (const char *)(cpu->mem + a);
+            const char *p = strpbrk(hay, (const char *)(cpu->mem + b));
+            sc_cdecl_ret(cpu, p ? (a + (uint32_t)(p - hay)) : 0u);
+            return 1;
+        }
+        if (strcmp(name, "_strupr") == 0) {
+            uint32_t a = sc_arg32(cpu, 0);
+            if (a && a < cpu->mem_size) {
+                for (char *p = (char *)(cpu->mem + a); *p; ++p) *p = (char)toupper((unsigned char)*p);
+            }
+            sc_cdecl_ret(cpu, a);
+            return 1;
+        }
+        if (strcmp(name, "toupper") == 0) {
+            sc_cdecl_ret(cpu, (uint32_t)toupper((int)(sc_arg32(cpu, 0) & 0xFFu)));
+            return 1;
+        }
+        if (strcmp(name, "strtol") == 0 || strcmp(name, "strtoul") == 0) {
+            uint32_t s = sc_arg32(cpu, 0), endp = sc_arg32(cpu, 1), base = sc_arg32(cpu, 2);
+            const char *str = (const char *)(cpu->mem + s);
+            char *ep = NULL;
+            uint32_t res = (name[3] == 't' && name[4] == 'o' && name[5] == 'u')
+                ? (uint32_t)strtoul(str, &ep, (int)base)
+                : (uint32_t)strtol(str, &ep, (int)base);
+            if (endp && ep) mem_w32(cpu, endp, s + (uint32_t)(ep - str));
+            sc_cdecl_ret(cpu, res);
+            return 1;
+        }
+        if (strcmp(name, "wcslen") == 0) {
+            uint32_t s = sc_arg32(cpu, 0), n = 0;
+            while (mem_r16(cpu, s + n * 2u) != 0) n++;
+            sc_cdecl_ret(cpu, n);
+            return 1;
+        }
+        if (strcmp(name, "wcstombs") == 0) {
+            uint32_t dst = sc_arg32(cpu, 0), src = sc_arg32(cpu, 1), maxn = sc_arg32(cpu, 2);
+            uint32_t n = 0;
+            while (n < maxn) {
+                uint16_t ch = mem_r16(cpu, src + n * 2u);
+                if (dst) cpu->mem[dst + n] = (uint8_t)(ch & 0xFFu);
+                if (ch == 0) break;
+                n++;
+            }
+            sc_cdecl_ret(cpu, n);
+            return 1;
+        }
+        if (strcmp(name, "vsprintf") == 0) {
+            uint32_t r = sc_vformat(cpu, sc_arg32(cpu, 0), sc_arg32(cpu, 1), sc_arg32(cpu, 2));
+            sc_cdecl_ret(cpu, r);
+            return 1;
+        }
+        if (strcmp(name, "_fullpath") == 0) {
+            uint32_t absbuf = sc_arg32(cpu, 0), rel = sc_arg32(cpu, 1), maxl = sc_arg32(cpu, 2);
+            const char *r = rel ? (const char *)(cpu->mem + rel) : "";
+            if (!absbuf) { absbuf = recomp_heap_alloc(cpu, 260, 1); maxl = 260; }
+            if (r[0] && r[1] == ':') {
+                snprintf((char *)(cpu->mem + absbuf), maxl, "%s", r);
+            } else {
+                snprintf((char *)(cpu->mem + absbuf), maxl, "C:\\StarCraft\\%s", r);
+            }
+            sc_cdecl_ret(cpu, absbuf);
+            return 1;
+        }
+        if (strcmp(name, "qsort") == 0) {
+            uint32_t base = sc_arg32(cpu, 0), num = sc_arg32(cpu, 1), sz = sc_arg32(cpu, 2), cmp = sc_arg32(cpu, 3);
+            if (base && num > 1 && sz > 0 && cmp) {
+                g_qsort_cpu = cpu;
+                g_qsort_cmp_va = cmp;
+                g_qsort_base_va = base;
+                qsort(cpu->mem + base, num, sz, sc_qsort_cmp);
+            }
+            sc_cdecl_ret(cpu, 0);
+            return 1;
+        }
+        if (strcmp(name, "_ftol") == 0) {
+            double v = fpu_pop(cpu);
+            int64_t iv = (int64_t)trunc(v);
+            cpu->eax = (uint32_t)(uint64_t)iv;
+            cpu->edx = (uint32_t)((uint64_t)iv >> 32);
+            cpu->esp += 4u;
+            return 1;
+        }
+        if (strcmp(name, "_CIpow") == 0) {
+            double y = fpu_pop(cpu);
+            double x = fpu_pop(cpu);
+            fpu_push(cpu, pow(x, y));
+            cpu->esp += 4u;
+            return 1;
+        }
+        if (strcmp(name, "_purecall") == 0) {
+            sc_cdecl_ret(cpu, 0);
+            return 1;
+        }
+    }
+
+    /* ======================================================================
+     * KERNEL32.dll additions
+     * ====================================================================== */
+    if (strcmp(name, "IsProcessorFeaturePresent") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "InitializeCriticalSection") == 0 ||
+        strcmp(name, "EnterCriticalSection") == 0 ||
+        strcmp(name, "LeaveCriticalSection") == 0 ||
+        strcmp(name, "DeleteCriticalSection") == 0) {
+        sc_stdcall_ret(cpu, 1, 0);
+        return 1;
+    }
+    if (strcmp(name, "InterlockedIncrement") == 0) {
+        uint32_t p = sc_arg32(cpu, 0);
+        int32_t v = p ? ((int32_t)mem_r32(cpu, p) + 1) : 1;
+        if (p) mem_w32(cpu, p, (uint32_t)v);
+        sc_stdcall_ret(cpu, 1, (uint32_t)v);
+        return 1;
+    }
+    if (strcmp(name, "InterlockedDecrement") == 0) {
+        uint32_t p = sc_arg32(cpu, 0);
+        int32_t v = p ? ((int32_t)mem_r32(cpu, p) - 1) : 0;
+        if (p) mem_w32(cpu, p, (uint32_t)v);
+        sc_stdcall_ret(cpu, 1, (uint32_t)v);
+        return 1;
+    }
+    if (strcmp(name, "TlsAlloc") == 0) {
+        uint32_t idx = (g_tls_next < 64) ? g_tls_next++ : 0xFFFFFFFFu;
+        sc_stdcall_ret(cpu, 0, idx);
+        return 1;
+    }
+    if (strcmp(name, "TlsGetValue") == 0) {
+        uint32_t idx = sc_arg32(cpu, 0);
+        sc_stdcall_ret(cpu, 1, (idx < 64) ? g_tls_slots[idx] : 0u);
+        return 1;
+    }
+    if (strcmp(name, "TlsSetValue") == 0) {
+        uint32_t idx = sc_arg32(cpu, 0), val = sc_arg32(cpu, 1);
+        if (idx < 64) g_tls_slots[idx] = val;
+        sc_stdcall_ret(cpu, 2, (idx < 64) ? 1u : 0u);
+        return 1;
+    }
+    if (strcmp(name, "TlsFree") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "GetTickCount") == 0) { sc_stdcall_ret(cpu, 0, hal_get_time_ms()); return 1; }
+    if (strcmp(name, "GetCurrentProcessId") == 0) { sc_stdcall_ret(cpu, 0, 1000u); return 1; }
+    if (strcmp(name, "GetCurrentThreadId") == 0) { sc_stdcall_ret(cpu, 0, 1001u); return 1; }
+    if (strcmp(name, "GetProcessHeap") == 0) { sc_stdcall_ret(cpu, 0, 0x30000001u); return 1; }
+    if (strcmp(name, "SetLastError") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "SetStdHandle") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "SetConsoleCtrlHandler") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "UnhandledExceptionFilter") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "SetThreadPriority") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "TerminateProcess") == 0) {
+        cpu->halted = 1;
+        cpu->exit_code = sc_arg32(cpu, 1);
+        sc_stdcall_ret(cpu, 2, 1);
+        return 1;
+    }
+    if (strcmp(name, "ExitThread") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "RaiseException") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "RtlUnwind") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "GetSystemInfo") == 0) {
+        uint32_t p = sc_arg32(cpu, 0);
+        if (p) {
+            memset(cpu->mem + p, 0, 36);
+            mem_w32(cpu, p + 4, 4096u);      /* dwPageSize */
+            mem_w32(cpu, p + 8, 0x00010000u);
+            mem_w32(cpu, p + 12, 0x7FFEFFFFu);
+            mem_w32(cpu, p + 16, 1u);        /* dwActiveProcessorMask */
+            mem_w32(cpu, p + 20, 1u);        /* dwNumberOfProcessors */
+            mem_w32(cpu, p + 24, 586u);      /* dwProcessorType */
+            mem_w32(cpu, p + 28, 65536u);    /* dwAllocationGranularity */
+        }
+        sc_stdcall_ret(cpu, 1, 0);
+        return 1;
+    }
+    if (strcmp(name, "MulDiv") == 0) {
+        int64_t a = (int32_t)sc_arg32(cpu, 0), b = (int32_t)sc_arg32(cpu, 1), c = (int32_t)sc_arg32(cpu, 2);
+        int32_t r = (c == 0) ? -1 : (int32_t)((a * b + (c / 2)) / c);
+        sc_stdcall_ret(cpu, 3, (uint32_t)r);
+        return 1;
+    }
+    if (strcmp(name, "lstrcpynA") == 0) {
+        uint32_t dst = sc_arg32(cpu, 0), src = sc_arg32(cpu, 1);
+        int32_t maxc = (int32_t)sc_arg32(cpu, 2);
+        if (dst && src && maxc > 0) {
+            int32_t i = 0;
+            for (; i < maxc - 1 && cpu->mem[src + i]; ++i) cpu->mem[dst + i] = cpu->mem[src + i];
+            cpu->mem[dst + i] = 0;
+        }
+        sc_stdcall_ret(cpu, 3, dst);
+        return 1;
+    }
+    if (strcmp(name, "CreateEventA") == 0) { sc_stdcall_ret(cpu, 4, 0x41000001u); return 1; }
+    if (strcmp(name, "SetEvent") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "WaitForMultipleObjects") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "CreateThread") == 0) {
+        uint32_t tid_ptr = sc_arg32(cpu, 5);
+        if (tid_ptr) mem_w32(cpu, tid_ptr, 1002u);
+        fprintf(stderr, "[win32] CreateThread(start=0x%08x, param=0x%08x) -> stub handle\n",
+                sc_arg32(cpu, 2), sc_arg32(cpu, 3));
+        sc_stdcall_ret(cpu, 6, 0x42000001u);
+        return 1;
+    }
+    if (strcmp(name, "GetFileSize") == 0) {
+        uint32_t h = sc_arg32(cpu, 0), hi_ptr = sc_arg32(cpu, 1);
+        FILE *fp = recomp_get_file_by_handle(h);
+        if (!fp) { sc_stdcall_ret(cpu, 2, 0xFFFFFFFFu); return 1; }
+        long cur = ftell(fp);
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, cur, SEEK_SET);
+        if (hi_ptr) mem_w32(cpu, hi_ptr, 0u);
+        sc_stdcall_ret(cpu, 2, (uint32_t)sz);
+        return 1;
+    }
+    if (strcmp(name, "CreateFileMappingA") == 0) {
+        uint32_t hfile = sc_arg32(cpu, 0);
+        for (int i = 0; i < MAX_FILE_MAPPINGS; ++i) {
+            if (!g_mappings[i].used) {
+                g_mappings[i].used = 1;
+                g_mappings[i].hfile = hfile;
+                g_mappings[i].va = 0;
+                g_mappings[i].size = sc_arg32(cpu, 4);
+                sc_stdcall_ret(cpu, 6, MAPPING_HANDLE_BASE + (uint32_t)i);
+                return 1;
+            }
+        }
+        sc_stdcall_ret(cpu, 6, 0);
+        return 1;
+    }
+    if (strcmp(name, "MapViewOfFile") == 0) {
+        uint32_t hmap = sc_arg32(cpu, 0), off_lo = sc_arg32(cpu, 3), nbytes = sc_arg32(cpu, 4);
+        if (hmap >= MAPPING_HANDLE_BASE && hmap < MAPPING_HANDLE_BASE + MAX_FILE_MAPPINGS) {
+            FileMapping *m = &g_mappings[hmap - MAPPING_HANDLE_BASE];
+            FILE *fp = recomp_get_file_by_handle(m->hfile);
+            if (fp) {
+                long cur = ftell(fp);
+                fseek(fp, 0, SEEK_END);
+                long fsz = ftell(fp);
+                uint32_t sz = nbytes ? nbytes : (uint32_t)(fsz - (long)off_lo);
+                uint32_t va = recomp_heap_alloc(cpu, sz, 0);
+                if (va) {
+                    fseek(fp, (long)off_lo, SEEK_SET);
+                    (void)fread(cpu->mem + va, 1, sz, fp);
+                }
+                fseek(fp, cur, SEEK_SET);
+                m->va = va;
+                sc_stdcall_ret(cpu, 5, va);
+                return 1;
+            }
+        }
+        sc_stdcall_ret(cpu, 5, 0);
+        return 1;
+    }
+    if (strcmp(name, "UnmapViewOfFile") == 0) {
+        uint32_t va = sc_arg32(cpu, 0);
+        recomp_heap_free(cpu, va);
+        sc_stdcall_ret(cpu, 1, 1);
+        return 1;
+    }
+    if (strcmp(name, "CreateDirectoryA") == 0) {
+        uint32_t p = sc_arg32(cpu, 0);
+        if (p) {
+            char out[1024];
+            recomp_resolve_game_path((const char *)(cpu->mem + p), out, sizeof(out), 1);
+            mkdir(out, 0755);
+        }
+        sc_stdcall_ret(cpu, 2, 1);
+        return 1;
+    }
+    if (strcmp(name, "SetFileAttributesA") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "GetDiskFreeSpaceA") == 0) {
+        uint32_t spc = sc_arg32(cpu, 1), bps = sc_arg32(cpu, 2), fc = sc_arg32(cpu, 3), tc = sc_arg32(cpu, 4);
+        if (spc) mem_w32(cpu, spc, 8);
+        if (bps) mem_w32(cpu, bps, 512);
+        if (fc)  mem_w32(cpu, fc, 65535);
+        if (tc)  mem_w32(cpu, tc, 65535);
+        sc_stdcall_ret(cpu, 5, 1);
+        return 1;
+    }
+    if (strcmp(name, "GetLogicalDriveStringsA") == 0) {
+        uint32_t len = sc_arg32(cpu, 0), buf = sc_arg32(cpu, 1);
+        const char drv[] = "C:\\\0D:\\\0";
+        if (buf && len >= sizeof(drv)) memcpy(cpu->mem + buf, drv, sizeof(drv));
+        sc_stdcall_ret(cpu, 2, 8);
+        return 1;
+    }
+    if (strcmp(name, "GetVolumeInformationA") == 0) {
+        uint32_t vname = sc_arg32(cpu, 1), vlen = sc_arg32(cpu, 2);
+        if (vname && vlen > 10) snprintf((char *)(cpu->mem + vname), vlen, "STARCRAFT");
+        sc_stdcall_ret(cpu, 8, 1);
+        return 1;
+    }
+    if (strcmp(name, "GetTempPathA") == 0) {
+        uint32_t len = sc_arg32(cpu, 0), buf = sc_arg32(cpu, 1);
+        const char *tp = "C:\\StarCraft\\";
+        if (buf && len > strlen(tp)) strcpy((char *)(cpu->mem + buf), tp);
+        sc_stdcall_ret(cpu, 2, (uint32_t)strlen(tp));
+        return 1;
+    }
+    if (strcmp(name, "GetTempFileNameA") == 0) {
+        uint32_t out = sc_arg32(cpu, 3);
+        if (out) strcpy((char *)(cpu->mem + out), "C:\\StarCraft\\sc_tmp.tmp");
+        sc_stdcall_ret(cpu, 4, 1);
+        return 1;
+    }
+    if (strcmp(name, "VirtualLock") == 0 || strcmp(name, "VirtualUnlock") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "VirtualQuery") == 0) {
+        uint32_t addr = sc_arg32(cpu, 0), buf = sc_arg32(cpu, 1);
+        if (buf) {
+            memset(cpu->mem + buf, 0, 28);
+            mem_w32(cpu, buf + 0, addr & ~0xFFFu);
+            mem_w32(cpu, buf + 12, 0x00100000u);
+            mem_w32(cpu, buf + 16, 0x1000u); /* MEM_COMMIT */
+            mem_w32(cpu, buf + 20, 0x04u);   /* PAGE_READWRITE */
+        }
+        sc_stdcall_ret(cpu, 3, 28);
+        return 1;
+    }
+    if (strcmp(name, "SystemTimeToFileTime") == 0) {
+        uint32_t ft = sc_arg32(cpu, 1);
+        if (ft) { mem_w32(cpu, ft, 0x10000000u); mem_w32(cpu, ft + 4, 0x01BD5A00u); }
+        sc_stdcall_ret(cpu, 2, 1);
+        return 1;
+    }
+    if (strcmp(name, "CompareFileTime") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "GetDateFormatA") == 0 || strcmp(name, "GetTimeFormatA") == 0) {
+        uint32_t buf = sc_arg32(cpu, 4), sz = sc_arg32(cpu, 5);
+        if (buf && sz > 8) strcpy((char *)(cpu->mem + buf), "03/31/98");
+        sc_stdcall_ret(cpu, 6, 9);
+        return 1;
+    }
+    if (strcmp(name, "GetLocaleInfoA") == 0) {
+        uint32_t buf = sc_arg32(cpu, 2), sz = sc_arg32(cpu, 3);
+        if (buf && sz > 1) { cpu->mem[buf] = '1'; cpu->mem[buf + 1] = 0; }
+        sc_stdcall_ret(cpu, 4, 2);
+        return 1;
+    }
+    if (strcmp(name, "GetLocaleInfoW") == 0) {
+        uint32_t buf = sc_arg32(cpu, 2), sz = sc_arg32(cpu, 3);
+        if (buf && sz > 1) { mem_w16(cpu, buf, '1'); mem_w16(cpu, buf + 2, 0); }
+        sc_stdcall_ret(cpu, 4, 2);
+        return 1;
+    }
+    if (strcmp(name, "FormatMessageA") == 0) { sc_stdcall_ret(cpu, 7, 0); return 1; }
+    if (strcmp(name, "FindResourceA") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "LoadResource") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "LockResource") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "SizeofResource") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "FreeResource") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+
+    /* ======================================================================
+     * ADVAPI32.dll
+     * ====================================================================== */
+    if (strcmp(name, "RegOpenKeyA") == 0) {
+        uint32_t out = sc_arg32(cpu, 2);
+        if (out) mem_w32(cpu, out, 0x50000001u);
+        sc_stdcall_ret(cpu, 3, 0);
+        return 1;
+    }
+    if (strcmp(name, "RegCreateKeyExA") == 0) {
+        uint32_t out = sc_arg32(cpu, 7), disp = sc_arg32(cpu, 8);
+        if (out) mem_w32(cpu, out, 0x50000001u);
+        if (disp) mem_w32(cpu, disp, 1u);
+        sc_stdcall_ret(cpu, 9, 0);
+        return 1;
+    }
+    if (strcmp(name, "RegSetValueExA") == 0) { sc_stdcall_ret(cpu, 6, 0); return 1; }
+    if (strcmp(name, "RegDeleteValueA") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "RegFlushKey") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "GetUserNameA") == 0) {
+        uint32_t buf = sc_arg32(cpu, 0), szp = sc_arg32(cpu, 1);
+        const char *u = "Commander";
+        if (buf) strcpy((char *)(cpu->mem + buf), u);
+        if (szp) mem_w32(cpu, szp, (uint32_t)strlen(u) + 1u);
+        sc_stdcall_ret(cpu, 2, 1);
+        return 1;
+    }
+
+    /* ======================================================================
+     * USER32.dll additions
+     * ====================================================================== */
+    if (strcmp(name, "wsprintfA") == 0) {
+        /* wsprintfA is cdecl! */
+        uint32_t r = sc_vformat(cpu, sc_arg32(cpu, 0), sc_arg32(cpu, 1), cpu->esp + 12u);
+        sc_cdecl_ret(cpu, r);
+        return 1;
+    }
+    if (strcmp(name, "SetPropA") == 0) {
+        uint32_t hwnd = sc_arg32(cpu, 0), key_arg = sc_arg32(cpu, 1), val = sc_arg32(cpu, 2);
+        char key[64];
+        format_prop_key(cpu, key_arg, key, sizeof(key));
+        int free_i = -1;
+        for (int i = 0; i < MAX_WIN_PROPS; ++i) {
+            if (g_win_props[i].used && g_win_props[i].hwnd == hwnd && strcasecmp(g_win_props[i].key, key) == 0) {
+                g_win_props[i].val = val;
+                sc_stdcall_ret(cpu, 3, 1);
+                return 1;
+            }
+            if (!g_win_props[i].used && free_i < 0) free_i = i;
+        }
+        if (free_i >= 0) {
+            g_win_props[free_i].used = 1;
+            g_win_props[free_i].hwnd = hwnd;
+            snprintf(g_win_props[free_i].key, sizeof(g_win_props[free_i].key), "%s", key);
+            g_win_props[free_i].val = val;
+        }
+        sc_stdcall_ret(cpu, 3, 1);
+        return 1;
+    }
+    if (strcmp(name, "GetPropA") == 0) {
+        uint32_t hwnd = sc_arg32(cpu, 0), key_arg = sc_arg32(cpu, 1);
+        char key[64];
+        format_prop_key(cpu, key_arg, key, sizeof(key));
+        for (int i = 0; i < MAX_WIN_PROPS; ++i) {
+            if (g_win_props[i].used && g_win_props[i].hwnd == hwnd && strcasecmp(g_win_props[i].key, key) == 0) {
+                sc_stdcall_ret(cpu, 2, g_win_props[i].val);
+                return 1;
+            }
+        }
+        sc_stdcall_ret(cpu, 2, 0);
+        return 1;
+    }
+    if (strcmp(name, "RemovePropA") == 0) {
+        uint32_t hwnd = sc_arg32(cpu, 0), key_arg = sc_arg32(cpu, 1);
+        char key[64];
+        format_prop_key(cpu, key_arg, key, sizeof(key));
+        for (int i = 0; i < MAX_WIN_PROPS; ++i) {
+            if (g_win_props[i].used && g_win_props[i].hwnd == hwnd && strcasecmp(g_win_props[i].key, key) == 0) {
+                uint32_t old = g_win_props[i].val;
+                g_win_props[i].used = 0;
+                sc_stdcall_ret(cpu, 2, old);
+                return 1;
+            }
+        }
+        sc_stdcall_ret(cpu, 2, 0);
+        return 1;
+    }
+    if (strcmp(name, "FindWindowA") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "FindWindowExA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "IsWindow") == 0) { sc_stdcall_ret(cpu, 1, sc_arg32(cpu, 0) ? 1u : 0u); return 1; }
+    if (strcmp(name, "IsWindowEnabled") == 0 || strcmp(name, "IsWindowVisible") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "IsIconic") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "EnableWindow") == 0 || strcmp(name, "ShowWindow") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "SetWindowTextA") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "GetWindowTextLengthA") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "GetWindowTextA") == 0 || strcmp(name, "GetClassNameA") == 0) {
+        uint32_t buf = sc_arg32(cpu, 1);
+        if (buf) cpu->mem[buf] = 0;
+        sc_stdcall_ret(cpu, 3, 0);
+        return 1;
+    }
+    if (strcmp(name, "GetClassInfoA") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "GetClassLongA") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "SetClassLongA") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "GetWindow") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "GetParent") == 0 || strcmp(name, "GetTopWindow") == 0 || strcmp(name, "GetLastActivePopup") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "GetDesktopWindow") == 0) { sc_stdcall_ret(cpu, 0, 0x00010000u); return 1; }
+    if (strcmp(name, "GetActiveWindow") == 0 || strcmp(name, "GetForegroundWindow") == 0 || strcmp(name, "GetFocus") == 0) { sc_stdcall_ret(cpu, 0, 0x00010001u); return 1; }
+    if (strcmp(name, "SetActiveWindow") == 0 || strcmp(name, "SetForegroundWindow") == 0) { sc_stdcall_ret(cpu, 1, 0x00010001u); return 1; }
+    if (strcmp(name, "GetWindowThreadProcessId") == 0) {
+        uint32_t pid = sc_arg32(cpu, 1);
+        if (pid) mem_w32(cpu, pid, 1000u);
+        sc_stdcall_ret(cpu, 2, 1001u);
+        return 1;
+    }
+    if (strcmp(name, "EnumWindows") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "AdjustWindowRectEx") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "GetDC") == 0) { sc_stdcall_ret(cpu, 1, 0x61000001u); return 1; }
+    if (strcmp(name, "ReleaseDC") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "BeginPaint") == 0) { sc_stdcall_ret(cpu, 2, 0x61000001u); return 1; }
+    if (strcmp(name, "EndPaint") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "InvalidateRect") == 0) { sc_stdcall_ret(cpu, 3, 1); return 1; }
+    if (strcmp(name, "GetUpdateRgn") == 0) { sc_stdcall_ret(cpu, 3, 1); return 1; }
+    if (strcmp(name, "GetSysColor") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "DrawEdge") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "DrawFocusRect") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "DrawTextA") == 0) { sc_stdcall_ret(cpu, 5, 16); return 1; }
+    if (strcmp(name, "ShowCursor") == 0) { sc_stdcall_ret(cpu, 1, sc_arg32(cpu, 0) ? 0u : 0xFFFFFFFFu); return 1; }
+    if (strcmp(name, "GetCursorPos") == 0) {
+        uint32_t pt = sc_arg32(cpu, 0);
+        if (pt) { mem_w32(cpu, pt, 320); mem_w32(cpu, pt + 4, 240); }
+        sc_stdcall_ret(cpu, 1, 1);
+        return 1;
+    }
+    if (strcmp(name, "SetCursorPos") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "ClipCursor") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "CreateCursor") == 0) { sc_stdcall_ret(cpu, 7, 0x62000001u); return 1; }
+    if (strcmp(name, "DestroyCursor") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "LoadCursorA") == 0) { sc_stdcall_ret(cpu, 2, 0x62000002u); return 1; }
+    if (strcmp(name, "SetCapture") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "ReleaseCapture") == 0) { sc_stdcall_ret(cpu, 0, 1); return 1; }
+    if (strcmp(name, "GetKeyState") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "PtInRect") == 0) {
+        uint32_t rc = sc_arg32(cpu, 0);
+        int32_t px = (int32_t)sc_arg32(cpu, 1), py = (int32_t)sc_arg32(cpu, 2);
+        int inside = 0;
+        if (rc) {
+            int32_t l = (int32_t)mem_r32(cpu, rc), t = (int32_t)mem_r32(cpu, rc + 4);
+            int32_t r = (int32_t)mem_r32(cpu, rc + 8), b = (int32_t)mem_r32(cpu, rc + 12);
+            inside = (px >= l && px < r && py >= t && py < b);
+        }
+        sc_stdcall_ret(cpu, 3, (uint32_t)inside);
+        return 1;
+    }
+    if (strcmp(name, "IntersectRect") == 0) {
+        uint32_t dst = sc_arg32(cpu, 0), s1 = sc_arg32(cpu, 1), s2 = sc_arg32(cpu, 2);
+        int ok = 0;
+        if (dst && s1 && s2) {
+            int32_t l = (int32_t)mem_r32(cpu, s1) > (int32_t)mem_r32(cpu, s2) ? (int32_t)mem_r32(cpu, s1) : (int32_t)mem_r32(cpu, s2);
+            int32_t t = (int32_t)mem_r32(cpu, s1 + 4) > (int32_t)mem_r32(cpu, s2 + 4) ? (int32_t)mem_r32(cpu, s1 + 4) : (int32_t)mem_r32(cpu, s2 + 4);
+            int32_t r = (int32_t)mem_r32(cpu, s1 + 8) < (int32_t)mem_r32(cpu, s2 + 8) ? (int32_t)mem_r32(cpu, s1 + 8) : (int32_t)mem_r32(cpu, s2 + 8);
+            int32_t b = (int32_t)mem_r32(cpu, s1 + 12) < (int32_t)mem_r32(cpu, s2 + 12) ? (int32_t)mem_r32(cpu, s1 + 12) : (int32_t)mem_r32(cpu, s2 + 12);
+            if (l < r && t < b) {
+                mem_w32(cpu, dst, (uint32_t)l); mem_w32(cpu, dst + 4, (uint32_t)t);
+                mem_w32(cpu, dst + 8, (uint32_t)r); mem_w32(cpu, dst + 12, (uint32_t)b);
+                ok = 1;
+            } else {
+                memset(cpu->mem + dst, 0, 16);
+            }
+        }
+        sc_stdcall_ret(cpu, 3, (uint32_t)ok);
+        return 1;
+    }
+    if (strcmp(name, "SetTimer") == 0) { sc_stdcall_ret(cpu, 4, sc_arg32(cpu, 1) ? sc_arg32(cpu, 1) : 1u); return 1; }
+    if (strcmp(name, "KillTimer") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "PostMessageA") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "SendMessageA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "CallWindowProcA") == 0) {
+        uint32_t proc = sc_arg32(cpu, 0), hwnd = sc_arg32(cpu, 1), msg = sc_arg32(cpu, 2), wp = sc_arg32(cpu, 3), lp = sc_arg32(cpu, 4);
+        uint32_t ret = 0;
+        if (proc && proc < 0x10000000u) {
+            push32(cpu, lp); push32(cpu, wp); push32(cpu, msg); push32(cpu, hwnd);
+            push32(cpu, RECOMP_RETURN_SENTINEL);
+            recomp_call(cpu, proc);
+            ret = cpu->eax;
+        }
+        sc_stdcall_ret(cpu, 5, ret);
+        return 1;
+    }
+    if (strcmp(name, "DefDlgProcA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "IsDialogMessageA") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "GetDlgItem") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "GetDlgCtrlID") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "GetDlgItemTextA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "SetDlgItemTextA") == 0) { sc_stdcall_ret(cpu, 3, 1); return 1; }
+    if (strcmp(name, "SendDlgItemMessageA") == 0) { sc_stdcall_ret(cpu, 5, 0); return 1; }
+    if (strcmp(name, "EndDialog") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "DestroyAcceleratorTable") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "WaitForInputIdle") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "ScreenToClient") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "LoadStringA") == 0) {
+        uint32_t hinst = sc_arg32(cpu, 0), uid = sc_arg32(cpu, 1), buf = sc_arg32(cpu, 2), maxc = sc_arg32(cpu, 3);
+        uint32_t copied = 0;
+        if (buf && maxc > 0) cpu->mem[buf] = 0;
+        if (hinst == 0) hinst = 0x00400000u;
+        if (hinst + 0x40u < cpu->mem_size && cpu->mem[hinst] == 'M' && cpu->mem[hinst + 1] == 'Z') {
+            uint32_t pe_off = mem_r32(cpu, hinst + 0x3Cu);
+            if (hinst + pe_off + 0x90u < cpu->mem_size && memcmp(cpu->mem + hinst + pe_off, "PE\0\0", 4) == 0) {
+                uint32_t rsrc_rva = mem_r32(cpu, hinst + pe_off + 24u + 96u + 16u);
+                if (rsrc_rva && hinst + rsrc_rva + 16u < cpu->mem_size) {
+                    uint32_t rbase = hinst + rsrc_rva;
+                    uint16_t n1 = mem_r16(cpu, rbase + 12u) + mem_r16(cpu, rbase + 14u);
+                    uint32_t block_id = (uid >> 4) + 1u;
+                    uint32_t str_idx = uid & 15u;
+                    for (uint16_t i = 0; i < n1; ++i) {
+                        uint32_t eid = mem_r32(cpu, rbase + 16u + i * 8u);
+                        uint32_t eoff = mem_r32(cpu, rbase + 20u + i * 8u);
+                        if (eid == 6u && (eoff & 0x80000000u)) { /* RT_STRING */
+                            uint32_t d2 = rbase + (eoff & 0x7FFFFFFFu);
+                            uint16_t n2 = mem_r16(cpu, d2 + 12u) + mem_r16(cpu, d2 + 14u);
+                            for (uint16_t j = 0; j < n2; ++j) {
+                                uint32_t bid = mem_r32(cpu, d2 + 16u + j * 8u);
+                                uint32_t boff = mem_r32(cpu, d2 + 20u + j * 8u);
+                                if (bid == block_id && (boff & 0x80000000u)) {
+                                    uint32_t d3 = rbase + (boff & 0x7FFFFFFFu);
+                                    uint32_t loff = mem_r32(cpu, d3 + 20u);
+                                    uint32_t data_rva = mem_r32(cpu, rbase + loff);
+                                    uint32_t p = hinst + data_rva;
+                                    for (uint32_t k = 0; k < str_idx; ++k) {
+                                        uint16_t sl = mem_r16(cpu, p);
+                                        p += 2u + (uint32_t)sl * 2u;
+                                    }
+                                    uint16_t slen = mem_r16(cpu, p);
+                                    p += 2u;
+                                    if (buf && maxc > 0) {
+                                        uint32_t n = (slen < maxc - 1u) ? slen : (maxc - 1u);
+                                        for (uint32_t k = 0; k < n; ++k) {
+                                            cpu->mem[buf + k] = (uint8_t)(mem_r16(cpu, p + k * 2u) & 0xFFu);
+                                        }
+                                        cpu->mem[buf + n] = 0;
+                                        copied = n;
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        sc_stdcall_ret(cpu, 4, copied);
+        return 1;
+    }
+
+    /* ======================================================================
+     * GDI32.dll additions
+     * ====================================================================== */
+    if (strcmp(name, "GetDeviceCaps") == 0) {
+        uint32_t idx = sc_arg32(cpu, 1);
+        uint32_t v = 0;
+        if (idx == 8) v = 640;         /* HORZRES */
+        else if (idx == 10) v = 480;   /* VERTRES */
+        else if (idx == 12) v = 8;     /* BITSPIXEL */
+        else if (idx == 14) v = 1;     /* PLANES */
+        else if (idx == 88 || idx == 90) v = 96; /* LOGPIXELSX/Y */
+        else if (idx == 104) v = 256;  /* SIZEPALETTE */
+        sc_stdcall_ret(cpu, 2, v);
+        return 1;
+    }
+    if (strcmp(name, "CreateCompatibleDC") == 0) { sc_stdcall_ret(cpu, 1, 0x63000001u); return 1; }
+    if (strcmp(name, "DeleteDC") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "SelectObject") == 0) { sc_stdcall_ret(cpu, 2, 0x64000001u); return 1; }
+    if (strcmp(name, "GetCurrentObject") == 0) { sc_stdcall_ret(cpu, 2, 0x64000001u); return 1; }
+    if (strcmp(name, "GetObjectA") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "CreateFontA") == 0) { sc_stdcall_ret(cpu, 14, 0x65000001u); return 1; }
+    if (strcmp(name, "CreateFontIndirectA") == 0) { sc_stdcall_ret(cpu, 1, 0x65000001u); return 1; }
+    if (strcmp(name, "SetTextColor") == 0 || strcmp(name, "SetBkColor") == 0 ||
+        strcmp(name, "SetBkMode") == 0 || strcmp(name, "SetTextAlign") == 0) {
+        sc_stdcall_ret(cpu, 2, 0);
+        return 1;
+    }
+    if (strcmp(name, "GetTextMetricsA") == 0) {
+        uint32_t tm = sc_arg32(cpu, 1);
+        if (tm) { memset(cpu->mem + tm, 0, 56); mem_w32(cpu, tm, 14); mem_w32(cpu, tm + 20, 8); }
+        sc_stdcall_ret(cpu, 2, 1);
+        return 1;
+    }
+    if (strcmp(name, "GetTextExtentPoint32A") == 0) {
+        uint32_t len = sc_arg32(cpu, 2), sz = sc_arg32(cpu, 3);
+        if (sz) { mem_w32(cpu, sz, len * 8u); mem_w32(cpu, sz + 4, 14u); }
+        sc_stdcall_ret(cpu, 4, 1);
+        return 1;
+    }
+    if (strcmp(name, "GetTextExtentExPointA") == 0) {
+        uint32_t len = sc_arg32(cpu, 2), nfit = sc_arg32(cpu, 4), sz = sc_arg32(cpu, 6);
+        if (nfit) mem_w32(cpu, nfit, len);
+        if (sz) { mem_w32(cpu, sz, len * 8u); mem_w32(cpu, sz + 4, 14u); }
+        sc_stdcall_ret(cpu, 7, 1);
+        return 1;
+    }
+    if (strcmp(name, "GetCharABCWidthsA") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "TextOutA") == 0) { sc_stdcall_ret(cpu, 5, 1); return 1; }
+    if (strcmp(name, "ExtTextOutA") == 0) { sc_stdcall_ret(cpu, 8, 1); return 1; }
+    if (strcmp(name, "MoveToEx") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "Rectangle") == 0) { sc_stdcall_ret(cpu, 5, 1); return 1; }
+    if (strcmp(name, "CreatePalette") == 0) { sc_stdcall_ret(cpu, 1, 0x66000001u); return 1; }
+    if (strcmp(name, "SelectPalette") == 0) { sc_stdcall_ret(cpu, 3, 0x66000001u); return 1; }
+    if (strcmp(name, "RealizePalette") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "GetPaletteEntries") == 0 || strcmp(name, "SetPaletteEntries") == 0 ||
+        strcmp(name, "GetSystemPaletteEntries") == 0) {
+        sc_stdcall_ret(cpu, 4, sc_arg32(cpu, 2));
+        return 1;
+    }
+    if (strcmp(name, "CreateDIBitmap") == 0) { sc_stdcall_ret(cpu, 6, 0x67000001u); return 1; }
+    if (strcmp(name, "GetDIBits") == 0) { sc_stdcall_ret(cpu, 7, 0); return 1; }
+    if (strcmp(name, "CreateRectRgn") == 0) { sc_stdcall_ret(cpu, 4, 0x68000001u); return 1; }
+    if (strcmp(name, "CombineRgn") == 0) { sc_stdcall_ret(cpu, 4, 2); return 1; }
+    if (strcmp(name, "GetRegionData") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "RectInRegion") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "GdiFlush") == 0) { sc_stdcall_ret(cpu, 0, 1); return 1; }
+
+    /* ======================================================================
+     * VERSION.dll / SHELL32.dll / comdlg32.dll
+     * ====================================================================== */
+    if (strcmp(name, "GetFileVersionInfoSizeA") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "GetFileVersionInfoA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "VerQueryValueA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "FindExecutableA") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "ShellExecuteA") == 0) { sc_stdcall_ret(cpu, 6, 33); return 1; }
+    if (strcmp(name, "SHGetSpecialFolderLocation") == 0) { sc_stdcall_ret(cpu, 3, 1); return 1; }
+    if (strcmp(name, "SHGetPathFromIDListA") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "GetSaveFileNameA") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+
+    return 0;
+}
