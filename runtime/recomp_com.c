@@ -1149,9 +1149,12 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
             }
             case 4: { /* GetCurrentPosition(this, pPlay, pWrite) */
                 uint32_t pp = arg32(cpu, 1), pw = arg32(cpu, 2);
+                uint32_t total = mem_r32(cpu, self + 24);
                 uint32_t pos = hal_audio_get_play_pos(hal_id);
+                if (total > 0) pos %= total;
+                uint32_t wpos = (total > 2048u) ? ((pos + 2048u) % total) : pos;
                 if (pp) mem_w32(cpu, pp, pos);
-                if (pw) mem_w32(cpu, pw, pos);
+                if (pw) mem_w32(cpu, pw, wpos);
                 stdcall_ret(cpu, 3, 0); return;
             }
             case 5: stdcall_ret(cpu, 4, 0); return; /* GetFormat */
@@ -1160,7 +1163,8 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
             case 8: { uint32_t p = arg32(cpu, 1); if (p) mem_w32(cpu, p, mem_r32(cpu, self + 28)); stdcall_ret(cpu, 2, 0); return; }
             case 9: { /* GetStatus */
                 uint32_t p = arg32(cpu, 1);
-                if (p) mem_w32(cpu, p, hal_audio_is_playing(hal_id) ? 1u : 0u);
+                uint32_t st = hal_audio_is_playing(hal_id) ? (mem_r32(cpu, self + 44) ? 5u : 1u) : 0u;
+                if (p) mem_w32(cpu, p, st);
                 stdcall_ret(cpu, 2, 0); return;
             }
             case 10: stdcall_ret(cpu, 3, 0); return; /* Initialize */
@@ -1187,6 +1191,7 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
             }
             case 12: { /* Play(this, res, prio, flags) */
                 uint32_t flags = arg32(cpu, 3);
+                mem_w32(cpu, self + 44, (flags & 1u) ? 1u : 0u);
                 hal_audio_play(hal_id, (flags & 1u) != 0);
                 stdcall_ret(cpu, 4, 0); return;
             }

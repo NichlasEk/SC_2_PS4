@@ -126,7 +126,7 @@ int hal_init(int width, int height, const char *title, int headless, const char 
         fprintf(stderr, "[hal] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
         return -1;
     }
-    SDL_GL_SetSwapInterval(headless ? 0 : 1);
+    SDL_GL_SetSwapInterval(0);
 
     glViewport(0, 0, g_win_w, g_win_h);
     glMatrixMode(GL_PROJECTION);
@@ -637,7 +637,12 @@ int hal_present(void) {
     if (g_screenshot_path[0] && g_max_frames > 0 && g_frame_count == g_max_frames) {
         save_ppm(g_screenshot_path);
     }
-    SDL_GL_SwapWindow(g_win);
+    static uint32_t s_last_swap = 0;
+    uint32_t now = SDL_GetTicks();
+    if (now - s_last_swap >= 14u || s_last_swap == 0) {
+        s_last_swap = now;
+        SDL_GL_SwapWindow(g_win);
+    }
     hal_poll_input(NULL);
     if (g_quit) return 1;
     if (g_max_frames > 0 && g_frame_count >= g_max_frames) return 1;

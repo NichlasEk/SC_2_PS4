@@ -1246,7 +1246,8 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "timeSetEvent") == 0) {
         uint32_t delay = sc_arg32(cpu, 0), cb = sc_arg32(cpu, 2), user = sc_arg32(cpu, 3), flags = sc_arg32(cpu, 4);
         uint32_t tid = 0;
-        if (cb && cb < 0x10000000u) {
+        /* Skip concurrent pthread for smackw32.dll (0x01100000..0x011FFFFF) — races with SmackDoFrame */
+        if (cb && cb < 0x10000000u && !(cb >= 0x01100000u && cb < 0x01200000u)) {
             pthread_mutex_lock(&g_mm_mtx);
             for (uint32_t i = 0; i < MAX_MM_TIMERS; ++i) {
                 if (!g_mm_timers[i].active) {

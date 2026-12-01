@@ -275,6 +275,14 @@ uint32_t recomp_get_wndproc(void) { return g_wndproc_va; }
 uint32_t recomp_get_hwnd(void) { return g_hwnd; }
 
 void recomp_post_win32_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (msg == 0x0200u && g_msg_head != g_msg_tail) {
+        uint32_t prev = (g_msg_tail + WIN_MSG_Q_SIZE - 1u) % WIN_MSG_Q_SIZE;
+        if (g_msg_q[prev].msg == 0x0200u) {
+            g_msg_q[prev].wp = wp;
+            g_msg_q[prev].lp = lp;
+            return;
+        }
+    }
     uint32_t next = (g_msg_tail + 1u) % WIN_MSG_Q_SIZE;
     if (next == g_msg_head) return;
     g_msg_q[g_msg_tail].hwnd = hwnd ? hwnd : g_hwnd;
