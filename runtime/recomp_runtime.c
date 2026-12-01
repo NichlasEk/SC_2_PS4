@@ -1,6 +1,7 @@
 #include "recomp_cpu.h"
 
 #include <ctype.h>
+#include <pthread.h>
 
 /* --------------------------------------------------------------------------
  * Minimal PE32 loader into our flat 32-bit arena
@@ -325,10 +326,16 @@ static int heap_bucket_for(uint32_t sz) {
     return b;
 }
 
+static pthread_mutex_t g_heap_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_heap_cursor = 0x04000000u;
+
 uint32_t recomp_heap_alloc(RecompCpu *cpu, uint32_t size, int zero_init) {
     if (size == 0) size = 16;
     size = (size + 15u) & ~15u;
     int b = heap_bucket_for(size);
+
+    pthread_mutex_lock(&g_heap_mtx);
+    if (cpu->heap_cursor > g_heap_cursor) g_heap_cursor = cpu->heap_cursor;
 
     /* First-fit within the target bucket */
     uint32_t prev = 0;
@@ -342,6 +349,8 @@ uint32_t recomp_heap_alloc(RecompCpu *cpu, uint32_t size, int zero_init) {
             else mem_w32(cpu, prev - 8u, nxt);
             mem_w32(cpu, cur - 12u, HEAP_MAGIC_USED);
             mem_w32(cpu, cur - 8u, 0u);
+            cpu->heap_cursor = g_heap_cursor;
+            pthread_mutex_unlock(&g_heap_mtx);
             if (zero_init) memset(cpu->mem + cur, 0, size);
             return cur;
         }
@@ -352,17 +361,20 @@ uint32_t recomp_heap_alloc(RecompCpu *cpu, uint32_t size, int zero_init) {
 
     /* Bump allocate with 16-byte header */
     uint32_t total = 16u + size;
-    if (cpu->heap_cursor + total >= cpu->mem_size - 4096u) {
+    if (g_heap_cursor + total >= cpu->mem_size - 4096u) {
+        pthread_mutex_unlock(&g_heap_mtx);
         fprintf(stderr, "[recomp] Out of arena heap memory! requested=%u\n", size);
         return 0;
     }
-    uint32_t hdr = cpu->heap_cursor;
-    cpu->heap_cursor += total;
+    uint32_t hdr = g_heap_cursor;
+    g_heap_cursor += total;
+    cpu->heap_cursor = g_heap_cursor;
     uint32_t addr = hdr + 16u;
     mem_w32(cpu, hdr + 0u, size);
     mem_w32(cpu, hdr + 4u, HEAP_MAGIC_USED);
     mem_w32(cpu, hdr + 8u, 0u);
     mem_w32(cpu, hdr + 12u, 0u);
+    pthread_mutex_unlock(&g_heap_mtx);
     if (zero_init) {
         memset(cpu->mem + addr, 0, size);
     }
@@ -370,20 +382,26 @@ uint32_t recomp_heap_alloc(RecompCpu *cpu, uint32_t size, int zero_init) {
 }
 
 void recomp_heap_free(RecompCpu *cpu, uint32_t addr) {
-    if (addr < 0x04000010u || addr >= cpu->heap_cursor) return;
+    pthread_mutex_lock(&g_heap_mtx);
+    if (addr < 0x04000010u || addr >= g_heap_cursor) { pthread_mutex_unlock(&g_heap_mtx); return; }
     uint32_t magic = mem_r32(cpu, addr - 12u);
-    if (magic != HEAP_MAGIC_USED) return;
+    if (magic != HEAP_MAGIC_USED) { pthread_mutex_unlock(&g_heap_mtx); return; }
     uint32_t sz = mem_r32(cpu, addr - 16u);
     int b = heap_bucket_for(sz);
     mem_w32(cpu, addr - 12u, HEAP_MAGIC_FREE);
     mem_w32(cpu, addr - 8u, g_free_buckets[b]);
     g_free_buckets[b] = addr;
+    pthread_mutex_unlock(&g_heap_mtx);
 }
 
 uint32_t recomp_heap_size(const RecompCpu *cpu, uint32_t addr) {
-    if (addr < 0x04000010u || addr >= cpu->heap_cursor) return 0;
-    if (mem_r32(cpu, addr - 12u) != HEAP_MAGIC_USED) return 0;
-    return mem_r32(cpu, addr - 16u);
+    pthread_mutex_lock(&g_heap_mtx);
+    uint32_t ret = 0;
+    if (addr >= 0x04000010u && addr < g_heap_cursor && mem_r32(cpu, addr - 12u) == HEAP_MAGIC_USED) {
+        ret = mem_r32(cpu, addr - 16u);
+    }
+    pthread_mutex_unlock(&g_heap_mtx);
+    return ret;
 }
 
 void recomp_unimplemented(RecompCpu *cpu, uint32_t pc, const char *detail) {

@@ -3,11 +3,13 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 
 extern int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int for_write);
 extern FILE *recomp_get_file_by_handle(uint32_t h);
@@ -29,9 +31,192 @@ static inline void sc_cdecl_ret(RecompCpu *cpu, uint32_t retval) {
     cpu->esp += 4u;
 }
 
-/* Simple TLS storage */
-static uint32_t g_tls_slots[64];
+/* Per-thread TLS storage (so MSVC CRT _beginthreadex audio thread has its own _ptiddata!) */
+static __thread uint32_t g_tls_slots[64];
 static uint32_t g_tls_next = 1;
+static pthread_mutex_t g_tls_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* Real Win32 Events backed by pthread_cond */
+#define MAX_WIN32_EVENTS 64
+#define EVENT_HANDLE_BASE 0x41000001u
+typedef struct Win32Event {
+    int used;
+    int manual_reset;
+    int signaled;
+    pthread_mutex_t mtx;
+    pthread_cond_t  cond;
+} Win32Event;
+static Win32Event g_events[MAX_WIN32_EVENTS];
+static pthread_mutex_t g_events_alloc_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t sc_create_event(int manual_reset, int initial_state) {
+    pthread_mutex_lock(&g_events_alloc_mtx);
+    for (uint32_t i = 0; i < MAX_WIN32_EVENTS; ++i) {
+        if (!g_events[i].used) {
+            g_events[i].used = 1;
+            g_events[i].manual_reset = manual_reset ? 1 : 0;
+            g_events[i].signaled = initial_state ? 1 : 0;
+            pthread_mutex_init(&g_events[i].mtx, NULL);
+            pthread_cond_init(&g_events[i].cond, NULL);
+            pthread_mutex_unlock(&g_events_alloc_mtx);
+            return EVENT_HANDLE_BASE + i;
+        }
+    }
+    pthread_mutex_unlock(&g_events_alloc_mtx);
+    return 0;
+}
+
+static void sc_set_event(uint32_t h, int state) {
+    if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return;
+    Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
+    if (!ev->used) return;
+    pthread_mutex_lock(&ev->mtx);
+    ev->signaled = state ? 1 : 0;
+    if (state) {
+        if (ev->manual_reset) pthread_cond_broadcast(&ev->cond);
+        else pthread_cond_signal(&ev->cond);
+    }
+    pthread_mutex_unlock(&ev->mtx);
+}
+
+uint32_t recomp_wait_for_single_object(uint32_t h, uint32_t ms) {
+    if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return 0u;
+    Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
+    if (!ev->used) return 0u;
+    pthread_mutex_lock(&ev->mtx);
+    uint32_t ret = 0u; /* WAIT_OBJECT_0 */
+    if (!ev->signaled) {
+        if (ms == 0u) {
+            ret = 0x102u; /* WAIT_TIMEOUT */
+        } else if (ms == 0xFFFFFFFFu) {
+            while (!ev->signaled) pthread_cond_wait(&ev->cond, &ev->mtx);
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += ms / 1000u;
+            ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            while (!ev->signaled) {
+                if (pthread_cond_timedwait(&ev->cond, &ev->mtx, &ts) != 0) break;
+            }
+            if (!ev->signaled) ret = 0x102u;
+        }
+    }
+    if (ret == 0u && !ev->manual_reset) ev->signaled = 0;
+    pthread_mutex_unlock(&ev->mtx);
+    return ret;
+}
+
+/* Real recursive CriticalSections backed by pthread_mutex */
+#define MAX_WIN32_CS 256
+static pthread_mutex_t g_cs_pool[MAX_WIN32_CS];
+static uint32_t        g_cs_va[MAX_WIN32_CS];
+static int             g_cs_used[MAX_WIN32_CS];
+static pthread_mutex_t g_cs_alloc_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t *sc_get_cs(uint32_t cs_va) {
+    if (!cs_va) return NULL;
+    pthread_mutex_lock(&g_cs_alloc_mtx);
+    for (int i = 0; i < MAX_WIN32_CS; ++i) {
+        if (g_cs_used[i] && g_cs_va[i] == cs_va) {
+            pthread_mutex_unlock(&g_cs_alloc_mtx);
+            return &g_cs_pool[i];
+        }
+    }
+    for (int i = 0; i < MAX_WIN32_CS; ++i) {
+        if (!g_cs_used[i]) {
+            pthread_mutexattr_t attr;
+            pthread_mutexattr_init(&attr);
+            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+            pthread_mutex_init(&g_cs_pool[i], &attr);
+            pthread_mutexattr_destroy(&attr);
+            g_cs_va[i] = cs_va;
+            g_cs_used[i] = 1;
+            pthread_mutex_unlock(&g_cs_alloc_mtx);
+            return &g_cs_pool[i];
+        }
+    }
+    pthread_mutex_unlock(&g_cs_alloc_mtx);
+    return NULL;
+}
+
+typedef struct ScThreadArgs {
+    uint8_t *mem;
+    uint32_t mem_size;
+    uint32_t stack_top;
+    uint32_t start_va;
+    uint32_t param;
+    uint32_t tid;
+} ScThreadArgs;
+
+static void *sc_guest_thread_trampoline(void *arg) {
+    ScThreadArgs a = *(ScThreadArgs *)arg;
+    free(arg);
+    RecompCpu tcpu;
+    memset(&tcpu, 0, sizeof(tcpu));
+    tcpu.mem = a.mem;
+    tcpu.mem_size = a.mem_size;
+    tcpu.esp = a.stack_top;
+    tcpu.heap_cursor = 0x04000000u;
+    tcpu.fp_cw = 0x037Fu;
+    tcpu.fs0 = 0xFFFFFFFFu;
+    tcpu.fs_teb = 0x00101000u + (a.tid & 0xFu) * 0x1000u;
+    push32(&tcpu, a.param);
+    push32(&tcpu, RECOMP_RETURN_SENTINEL);
+    fprintf(stderr, "[thread %u] Starting lifted thread @ 0x%08x (param=0x%08x, stack=0x%08x)\n",
+            a.tid, a.start_va, a.param, a.stack_top);
+    recomp_call(&tcpu, a.start_va);
+    fprintf(stderr, "[thread %u] Exited (eax=0x%08x halted=%d)\n", a.tid, tcpu.eax, tcpu.halted);
+    return NULL;
+}
+
+/* Real winmm timeSetEvent / timeKillEvent backed by pthread */
+#define MAX_MM_TIMERS 16
+typedef struct MmTimerSlot {
+    volatile int active;
+    uint32_t id;
+    uint32_t delay_ms;
+    uint32_t cb_va;
+    uint32_t user;
+    int      periodic;
+    uint8_t *mem;
+    uint32_t mem_size;
+    uint32_t stack_top;
+} MmTimerSlot;
+static MmTimerSlot g_mm_timers[MAX_MM_TIMERS];
+static pthread_mutex_t g_mm_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void *mm_timer_thread(void *arg) {
+    MmTimerSlot *s = (MmTimerSlot *)arg;
+    RecompCpu tcpu;
+    memset(&tcpu, 0, sizeof(tcpu));
+    tcpu.mem = s->mem;
+    tcpu.mem_size = s->mem_size;
+    tcpu.heap_cursor = 0x04000000u;
+    tcpu.fp_cw = 0x037Fu;
+    tcpu.fs0 = 0xFFFFFFFFu;
+    tcpu.fs_teb = 0x00110000u + (s->id & 0xFu) * 0x1000u;
+    while (s->active) {
+        struct timespec ts;
+        uint32_t d = s->delay_ms ? s->delay_ms : 10u;
+        ts.tv_sec = d / 1000u;
+        ts.tv_nsec = (long)(d % 1000u) * 1000000L;
+        nanosleep(&ts, NULL);
+        if (!s->active) break;
+        tcpu.esp = s->stack_top;
+        tcpu.halted = 0;
+        /* stdcall TimeProc(uID, uMsg=0, dwUser, dw1=0, dw2=0) */
+        push32(&tcpu, 0u);
+        push32(&tcpu, 0u);
+        push32(&tcpu, s->user);
+        push32(&tcpu, 0u);
+        push32(&tcpu, s->id);
+        push32(&tcpu, RECOMP_RETURN_SENTINEL);
+        recomp_call(&tcpu, s->cb_va);
+        if (!s->periodic) { s->active = 0; break; }
+    }
+    return NULL;
+}
 
 /* Simple window property storage (used heavily by storm.dll!) */
 typedef struct WinProp {
@@ -267,29 +452,43 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "SetErrorMode") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
     if (strcmp(name, "DisableThreadLibraryCalls") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
     if (strcmp(name, "IsProcessorFeaturePresent") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
-    if (strcmp(name, "InitializeCriticalSection") == 0 ||
-        strcmp(name, "EnterCriticalSection") == 0 ||
-        strcmp(name, "LeaveCriticalSection") == 0 ||
-        strcmp(name, "DeleteCriticalSection") == 0) {
+    if (strcmp(name, "InitializeCriticalSection") == 0) {
+        (void)sc_get_cs(sc_arg32(cpu, 0));
+        sc_stdcall_ret(cpu, 1, 0);
+        return 1;
+    }
+    if (strcmp(name, "EnterCriticalSection") == 0) {
+        pthread_mutex_t *m = sc_get_cs(sc_arg32(cpu, 0));
+        if (m) pthread_mutex_lock(m);
+        sc_stdcall_ret(cpu, 1, 0);
+        return 1;
+    }
+    if (strcmp(name, "LeaveCriticalSection") == 0) {
+        pthread_mutex_t *m = sc_get_cs(sc_arg32(cpu, 0));
+        if (m) pthread_mutex_unlock(m);
+        sc_stdcall_ret(cpu, 1, 0);
+        return 1;
+    }
+    if (strcmp(name, "DeleteCriticalSection") == 0) {
         sc_stdcall_ret(cpu, 1, 0);
         return 1;
     }
     if (strcmp(name, "InterlockedIncrement") == 0) {
         uint32_t p = sc_arg32(cpu, 0);
-        int32_t v = p ? ((int32_t)mem_r32(cpu, p) + 1) : 1;
-        if (p) mem_w32(cpu, p, (uint32_t)v);
+        int32_t v = p ? __sync_add_and_fetch((int32_t *)(cpu->mem + p), 1) : 1;
         sc_stdcall_ret(cpu, 1, (uint32_t)v);
         return 1;
     }
     if (strcmp(name, "InterlockedDecrement") == 0) {
         uint32_t p = sc_arg32(cpu, 0);
-        int32_t v = p ? ((int32_t)mem_r32(cpu, p) - 1) : 0;
-        if (p) mem_w32(cpu, p, (uint32_t)v);
+        int32_t v = p ? __sync_sub_and_fetch((int32_t *)(cpu->mem + p), 1) : 0;
         sc_stdcall_ret(cpu, 1, (uint32_t)v);
         return 1;
     }
     if (strcmp(name, "TlsAlloc") == 0) {
+        pthread_mutex_lock(&g_tls_mtx);
         uint32_t idx = (g_tls_next < 64) ? g_tls_next++ : 0xFFFFFFFFu;
+        pthread_mutex_unlock(&g_tls_mtx);
         sc_stdcall_ret(cpu, 0, idx);
         return 1;
     }
@@ -307,7 +506,7 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "TlsFree") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
     if (strcmp(name, "GetTickCount") == 0) { sc_stdcall_ret(cpu, 0, hal_get_time_ms()); return 1; }
     if (strcmp(name, "GetCurrentProcessId") == 0) { sc_stdcall_ret(cpu, 0, 1000u); return 1; }
-    if (strcmp(name, "GetCurrentThreadId") == 0) { sc_stdcall_ret(cpu, 0, 1001u); return 1; }
+    if (strcmp(name, "GetCurrentThreadId") == 0) { sc_stdcall_ret(cpu, 0, (uint32_t)((uintptr_t)pthread_self() & 0x7FFFFFFFu) | 1u); return 1; }
     if (strcmp(name, "GetProcessHeap") == 0) { sc_stdcall_ret(cpu, 0, 0x30000001u); return 1; }
     if (strcmp(name, "SetLastError") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
     if (strcmp(name, "SetStdHandle") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
@@ -320,7 +519,12 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         sc_stdcall_ret(cpu, 2, 1);
         return 1;
     }
-    if (strcmp(name, "ExitThread") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "ExitThread") == 0) {
+        cpu->halted = 1;
+        cpu->exit_code = sc_arg32(cpu, 0);
+        sc_stdcall_ret(cpu, 1, 0);
+        return 1;
+    }
     if (strcmp(name, "RaiseException") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
     if (strcmp(name, "RtlUnwind") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
     if (strcmp(name, "GetSystemInfo") == 0) {
@@ -355,15 +559,57 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         sc_stdcall_ret(cpu, 3, dst);
         return 1;
     }
-    if (strcmp(name, "CreateEventA") == 0) { sc_stdcall_ret(cpu, 4, 0x41000001u); return 1; }
-    if (strcmp(name, "SetEvent") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "CreateEventA") == 0) {
+        int manual_reset = sc_arg32(cpu, 1) != 0;
+        int init_state = sc_arg32(cpu, 2) != 0;
+        uint32_t h = sc_create_event(manual_reset, init_state);
+        sc_stdcall_ret(cpu, 4, h ? h : 0x41000001u);
+        return 1;
+    }
+    if (strcmp(name, "SetEvent") == 0) {
+        sc_set_event(sc_arg32(cpu, 0), 1);
+        sc_stdcall_ret(cpu, 1, 1);
+        return 1;
+    }
+    if (strcmp(name, "ResetEvent") == 0) {
+        sc_set_event(sc_arg32(cpu, 0), 0);
+        sc_stdcall_ret(cpu, 1, 1);
+        return 1;
+    }
     if (strcmp(name, "WaitForMultipleObjects") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
     if (strcmp(name, "CreateThread") == 0) {
         uint32_t start = sc_arg32(cpu, 2), param = sc_arg32(cpu, 3), tid_ptr = sc_arg32(cpu, 5);
-        if (tid_ptr) mem_w32(cpu, tid_ptr, 1002u);
-        fprintf(stderr, "[win32] CreateThread(start=0x%08x, param=0x%08x)\n", start, param);
-        /* Return 0 for storm.dll CD async reader so it falls back to synchronous reading */
-        sc_stdcall_ret(cpu, 6, (start == 0x01010660u) ? 0u : 0x42000001u);
+        static uint32_t s_next_tid = 1002u;
+        uint32_t tid = s_next_tid++;
+        if (tid_ptr) mem_w32(cpu, tid_ptr, tid);
+        uint32_t real_fn = (start == 0x004b8750u && param && param + 0x50u < cpu->mem_size) ? mem_r32(cpu, param + 0x48u) : 0u;
+        fprintf(stderr, "[win32] CreateThread(start=0x%08x, param=0x%08x, real_fn=0x%08x)\n", start, param, real_fn);
+        if (start == 0x01010660u) {
+            /* Return 0 for storm.dll CD async reader so it falls back to synchronous reading */
+            sc_stdcall_ret(cpu, 6, 0u);
+            return 1;
+        }
+        if (start == 0x004b8750u) {
+            /* Spawn real pthread for StarCraft audio/voice/music thread! */
+            uint32_t stack_sz = 1024u * 1024u;
+            uint32_t stack_base = recomp_heap_alloc(cpu, stack_sz, 0);
+            if (stack_base) {
+                ScThreadArgs *ta = (ScThreadArgs *)malloc(sizeof(ScThreadArgs));
+                ta->mem = cpu->mem;
+                ta->mem_size = cpu->mem_size;
+                ta->stack_top = (stack_base + stack_sz - 64u) & ~15u;
+                ta->start_va = start;
+                ta->param = param;
+                ta->tid = tid;
+                pthread_t pt;
+                if (pthread_create(&pt, NULL, sc_guest_thread_trampoline, ta) == 0) {
+                    pthread_detach(pt);
+                } else {
+                    free(ta);
+                }
+            }
+        }
+        sc_stdcall_ret(cpu, 6, 0x42000000u + (tid & 0xFFu));
         return 1;
     }
     if (strcmp(name, "GetFileSize") == 0) {
@@ -997,8 +1243,49 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "waveOutPrepareHeader") == 0 || strcmp(name, "waveOutUnprepareHeader") == 0 ||
         strcmp(name, "waveOutWrite") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
     if (strcmp(name, "waveOutSetVolume") == 0 || strcmp(name, "waveOutGetID") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
-    if (strcmp(name, "timeSetEvent") == 0) { sc_stdcall_ret(cpu, 5, 1); return 1; }
-    if (strcmp(name, "timeKillEvent") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "timeSetEvent") == 0) {
+        uint32_t delay = sc_arg32(cpu, 0), cb = sc_arg32(cpu, 2), user = sc_arg32(cpu, 3), flags = sc_arg32(cpu, 4);
+        uint32_t tid = 0;
+        if (cb && cb < 0x10000000u) {
+            pthread_mutex_lock(&g_mm_mtx);
+            for (uint32_t i = 0; i < MAX_MM_TIMERS; ++i) {
+                if (!g_mm_timers[i].active) {
+                    MmTimerSlot *s = &g_mm_timers[i];
+                    if (!s->stack_top) {
+                        uint32_t sb = recomp_heap_alloc(cpu, 256u * 1024u, 0);
+                        s->stack_top = sb ? ((sb + 256u * 1024u - 64u) & ~15u) : 0u;
+                    }
+                    if (s->stack_top) {
+                        s->id = i + 1u;
+                        s->delay_ms = delay;
+                        s->cb_va = cb;
+                        s->user = user;
+                        s->periodic = (flags & 1u) != 0;
+                        s->mem = cpu->mem;
+                        s->mem_size = cpu->mem_size;
+                        s->active = 1;
+                        pthread_t pt;
+                        if (pthread_create(&pt, NULL, mm_timer_thread, s) == 0) {
+                            pthread_detach(pt);
+                            tid = s->id;
+                        } else {
+                            s->active = 0;
+                        }
+                    }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_mm_mtx);
+        }
+        sc_stdcall_ret(cpu, 5, tid ? tid : 1u);
+        return 1;
+    }
+    if (strcmp(name, "timeKillEvent") == 0) {
+        uint32_t id = sc_arg32(cpu, 0);
+        if (id >= 1u && id <= MAX_MM_TIMERS) g_mm_timers[id - 1u].active = 0;
+        sc_stdcall_ret(cpu, 1, 0);
+        return 1;
+    }
     if (strcmp(name, "StretchBlt") == 0) { sc_stdcall_ret(cpu, 11, 1); return 1; }
     if (strcmp(name, "StretchDIBits") == 0) { sc_stdcall_ret(cpu, 13, 1); return 1; }
     if (strcmp(name, "BitBlt") == 0) { sc_stdcall_ret(cpu, 9, 1); return 1; }

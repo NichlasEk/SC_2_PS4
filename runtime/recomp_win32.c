@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +35,7 @@ static inline void stdcall_ret(RecompCpu *cpu, int nargs, uint32_t ret_val) {
     cpu->esp += 4u + (uint32_t)nargs * 4u;
 }
 
-static uint32_t g_last_error = 0;
+static __thread uint32_t g_last_error = 0;
 static uint32_t g_cmdline_va = 0;
 static uint32_t g_env_a_va = 0;
 static uint32_t g_env_w_va = 0;
@@ -137,29 +138,36 @@ typedef struct OpenFile {
     size_t   pos;
 } OpenFile;
 static OpenFile g_files[MAX_OPEN_FILES];
+static pthread_mutex_t g_files_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static uint32_t alloc_file_handle(FILE *fp) {
+    pthread_mutex_lock(&g_files_mtx);
     for (uint32_t i = 0; i < MAX_OPEN_FILES; ++i) {
         if (!g_files[i].fp && !g_files[i].mem) {
             g_files[i].fp = fp;
             g_files[i].mem = NULL;
             g_files[i].size = 0;
             g_files[i].pos = 0;
+            pthread_mutex_unlock(&g_files_mtx);
             return FILE_HANDLE_BASE + i;
         }
     }
+    pthread_mutex_unlock(&g_files_mtx);
     return 0xFFFFFFFFu;
 }
 static uint32_t alloc_mem_file_handle(uint8_t *buf, size_t size) {
+    pthread_mutex_lock(&g_files_mtx);
     for (uint32_t i = 0; i < MAX_OPEN_FILES; ++i) {
         if (!g_files[i].fp && !g_files[i].mem) {
             g_files[i].fp = NULL;
             g_files[i].mem = buf;
             g_files[i].size = size;
             g_files[i].pos = 0;
+            pthread_mutex_unlock(&g_files_mtx);
             return FILE_HANDLE_BASE + i;
         }
     }
+    pthread_mutex_unlock(&g_files_mtx);
     return 0xFFFFFFFFu;
 }
 static OpenFile *get_open_file(uint32_t h) {
@@ -462,7 +470,12 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     if (strcmp(name, "SetEnvironmentVariableA") == 0) { stdcall_ret(cpu, 2, 1); return; }
     if (strcmp(name, "IsBadReadPtr") == 0 || strcmp(name, "IsBadWritePtr") == 0) { stdcall_ret(cpu, 2, 0); return; }
     if (strcmp(name, "IsBadCodePtr") == 0) { stdcall_ret(cpu, 1, 0); return; }
-    if (strcmp(name, "WaitForSingleObject") == 0) { stdcall_ret(cpu, 2, 0); return; }
+    if (strcmp(name, "WaitForSingleObject") == 0) {
+        extern uint32_t recomp_wait_for_single_object(uint32_t h, uint32_t ms);
+        uint32_t r = recomp_wait_for_single_object(arg32(cpu, 0), arg32(cpu, 1));
+        stdcall_ret(cpu, 2, r);
+        return;
+    }
     if (strcmp(name, "FileTimeToLocalFileTime") == 0) {
         uint32_t s = arg32(cpu, 0), d = arg32(cpu, 1);
         if (s && d) mem_w64(cpu, d, mem_r64(cpu, s));
