@@ -589,8 +589,8 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
             sc_stdcall_ret(cpu, 6, 0u);
             return 1;
         }
-        if (start == 0x004b8750u) {
-            /* Spawn real pthread for StarCraft audio/voice/music thread! */
+        if (start != 0u) {
+            /* Spawn real pthread for StarCraft audio/voice/music (0x004b8750) and storm.dll SNet turn thread (0x0101c560)! */
             uint32_t stack_sz = 1024u * 1024u;
             uint32_t stack_base = recomp_heap_alloc(cpu, stack_sz, 0);
             if (stack_base) {
