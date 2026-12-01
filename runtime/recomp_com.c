@@ -1170,12 +1170,19 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 uint32_t pp2 = arg32(cpu, 5), pb2 = arg32(cpu, 6);
                 uint32_t pcm_va = mem_r32(cpu, self + 20);
                 uint32_t total  = mem_r32(cpu, self + 24);
-                if (off >= total) off = 0;
-                if (bytes == 0 || off + bytes > total) bytes = total - off;
+                if (total == 0) { stdcall_ret(cpu, 8, 0x80070057u); return; }
+                off %= total;
+                if (bytes == 0 || bytes > total) bytes = total;
+                uint32_t b1 = bytes, b2 = 0, p2 = 0;
+                if (off + bytes > total) {
+                    b1 = total - off;
+                    b2 = bytes - b1;
+                    p2 = pcm_va;
+                }
                 if (pp1) mem_w32(cpu, pp1, pcm_va + off);
-                if (pb1) mem_w32(cpu, pb1, bytes);
-                if (pp2) mem_w32(cpu, pp2, 0);
-                if (pb2) mem_w32(cpu, pb2, 0);
+                if (pb1) mem_w32(cpu, pb1, b1);
+                if (pp2) mem_w32(cpu, pp2, p2);
+                if (pb2) mem_w32(cpu, pb2, b2);
                 stdcall_ret(cpu, 8, 0); return;
             }
             case 12: { /* Play(this, res, prio, flags) */

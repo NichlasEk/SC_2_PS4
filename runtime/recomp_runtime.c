@@ -521,8 +521,8 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
                         }
                         dst = (uint32_t)((int32_t)dst + (int32_t)(xit * 2u) + adj_d);
                         if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
-                    } else if (kind == 6 || kind == 7) { /* prolog: 1px blend, loop: 4px blend via 64KB table */
-                        uint32_t n = 1u + xit * 4u;
+                    } else if (kind == 6 || kind == 7) { /* Storm 4px+rem blended blit: xit is in bytes! */
+                        uint32_t n = xit;
                         if (src && tbl && dst + n <= cpu->mem_size && src + n <= cpu->mem_size && tbl + 65536u <= cpu->mem_size) {
                             for (uint32_t x = 0; x < n; ++x) {
                                 uint8_t s = cpu->mem[src + x];
