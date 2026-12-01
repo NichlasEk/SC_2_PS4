@@ -25,9 +25,9 @@ uint32_t g_recomp_mem_size = 0;
 extern void recomp_set_game_root(const char *root);
 
 #ifdef __PS4__
-#define RECOMP_ARENA_SIZE (256u * 1024u * 1024u) /* 256 MB fits PS4 flexible memory */
+#define RECOMP_ARENA_SIZE (512u * 1024u * 1024u) /* 512 MB demand-paged flexible memory */
 #else
-#define RECOMP_ARENA_SIZE (512u * 1024u * 1024u) /* 512 MB */
+#define RECOMP_ARENA_SIZE (768u * 1024u * 1024u) /* 768 MB */
 #endif
 #define RECOMP_STORM_BASE 0x01000000u
 #define RECOMP_SMACK_BASE 0x01100000u

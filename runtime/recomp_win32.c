@@ -411,12 +411,28 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         return;
     }
     if (strcmp(name, "VirtualAlloc") == 0) {
-        uint32_t p = recomp_heap_alloc(cpu, arg32(cpu, 1), 1);
+        uint32_t lpAddr = arg32(cpu, 0);
+        uint32_t dwSize = arg32(cpu, 1);
+        uint32_t flType = arg32(cpu, 2);
+        /* MEM_COMMIT (0x1000) on an already-reserved address returns lpAddr in-place */
+        if (lpAddr != 0 && (flType & 0x2000u) == 0 && lpAddr < cpu->mem_size) {
+            stdcall_ret(cpu, 4, lpAddr);
+            return;
+        }
+        uint32_t p = recomp_heap_alloc(cpu, dwSize, 1);
         stdcall_ret(cpu, 4, p);
         return;
     }
     if (strcmp(name, "VirtualFree") == 0) {
-        recomp_heap_free(cpu, arg32(cpu, 0));
+        uint32_t lpAddr = arg32(cpu, 0);
+        uint32_t dwSize = arg32(cpu, 1);
+        uint32_t dwType = arg32(cpu, 2);
+        if (dwType & 0x8000u) { /* MEM_RELEASE */
+            recomp_heap_free(cpu, lpAddr);
+        } else if ((dwType & 0x4000u) && lpAddr && dwSize && (uint64_t)lpAddr + dwSize <= cpu->mem_size) {
+            /* MEM_DECOMMIT: zero pages, keep reservation intact */
+            memset(cpu->mem + lpAddr, 0, dwSize);
+        }
         stdcall_ret(cpu, 3, 1);
         return;
     }
