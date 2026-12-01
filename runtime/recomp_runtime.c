@@ -384,21 +384,141 @@ void recomp_unimplemented(RecompCpu *cpu, uint32_t pc, const char *detail) {
 }
 
 static int g_trace_calls = -1;
+static uint32_t g_call_ring[16];
+static uint32_t g_call_ring_pos = 0;
 
 void recomp_call(RecompCpu *cpu, uint32_t addr) {
     if (cpu->halted) return;
     if (g_trace_calls < 0) g_trace_calls = getenv("RECOMP_TRACE") != NULL;
     cpu->call_count++;
+    g_call_ring[g_call_ring_pos++ & 15u] = addr;
     if (g_trace_calls) {
         fprintf(stderr, "[call #%llu] 0x%08x (esp=0x%08x, ret=0x%08x)\n",
                 (unsigned long long)cpu->call_count, addr, cpu->esp,
                 cpu->esp < cpu->mem_size - 4u ? mem_r32(cpu, cpu->esp) : 0u);
     }
-    if (addr == 0x00440a30u) {
-        fprintf(stderr, "[sc] LoadFile(\"%s\", opt=%u)\n",
-                (cpu->ecx && cpu->ecx < cpu->mem_size) ? (const char *)(cpu->mem + cpu->ecx) : "?",
-                mem_r32(cpu, cpu->esp + 20u));
+    /* Native fast-path for storm.dll SCodeExecute(handle, SCODEEXECUTEDATA *data) */
+    if (addr == 0x01006090u) {
+        uint32_t handle = mem_r32(cpu, cpu->esp + 4u);
+        uint32_t data   = mem_r32(cpu, cpu->esp + 8u);
+        if (data && data + 48u <= cpu->mem_size) {
+            uint32_t xit   = mem_r32(cpu, data + 0x08u);
+            uint32_t yit   = mem_r32(cpu, data + 0x0Cu);
+            int32_t  adj_d = (int32_t)mem_r32(cpu, data + 0x10u);
+            int32_t  adj_s = (int32_t)mem_r32(cpu, data + 0x14u);
+            uint32_t dst   = mem_r32(cpu, data + 0x18u);
+            uint32_t src   = mem_r32(cpu, data + 0x1Cu);
+            uint32_t tbl   = mem_r32(cpu, data + 0x20u);
+            static int s_sc_log = 0;
+            if (s_sc_log < 8) {
+                fprintf(stderr, "[scode] SCodeExecute(h=0x%08x, %ux%u, dst=0x%08x(+%d), src=0x%08x(+%d), tbl=0x%08x)\n",
+                        handle, xit, yit, dst, adj_d, src, adj_s, tbl);
+                s_sc_log++;
+            }
+            if (xit > 0 && yit > 0 && dst && dst < cpu->mem_size) {
+                for (uint32_t y = 0; y < yit; ++y) {
+                    if (dst + xit > cpu->mem_size) break;
+                    if (src && src + xit <= cpu->mem_size) {
+                        if (tbl && tbl + 256u <= cpu->mem_size) {
+                            for (uint32_t x = 0; x < xit; ++x) {
+                                uint8_t px = cpu->mem[src + x];
+                                if (px) cpu->mem[dst + x] = cpu->mem[tbl + px];
+                            }
+                        } else {
+                            for (uint32_t x = 0; x < xit; ++x) {
+                                uint8_t px = cpu->mem[src + x];
+                                if (px) cpu->mem[dst + x] = px;
+                            }
+                        }
+                    } else if (tbl && tbl + 256u <= cpu->mem_size) {
+                        for (uint32_t x = 0; x < xit; ++x) {
+                            cpu->mem[dst + x] = cpu->mem[tbl + cpu->mem[dst + x]];
+                        }
+                    }
+                    dst = (uint32_t)((int32_t)dst + (int32_t)xit + adj_d);
+                    if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
+                }
+            }
+        }
+        cpu->eax = 1u;
+        cpu->esp += 12u; /* stdcall: 2 args + retaddr */
+        return;
     }
+
+    /* Native fast-path for storm.dll SBltROP3 (replaces runtime x86 JIT blitter!) */
+    if (addr == 0x01001380u) {
+        uint32_t dst_va    = mem_r32(cpu, cpu->esp + 4u);
+        uint32_t src_va    = mem_r32(cpu, cpu->esp + 8u);
+        int32_t  w         = (int32_t)mem_r32(cpu, cpu->esp + 12u);
+        int32_t  h         = (int32_t)mem_r32(cpu, cpu->esp + 16u);
+        int32_t  dst_pitch = (int32_t)mem_r32(cpu, cpu->esp + 20u);
+        int32_t  src_pitch = (int32_t)mem_r32(cpu, cpu->esp + 24u);
+        uint32_t pattern   = mem_r32(cpu, cpu->esp + 28u);
+        uint32_t rop3      = mem_r32(cpu, cpu->esp + 32u);
+        if (w > 0 && h > 0 && dst_va && dst_va < cpu->mem_size) {
+            uint8_t rop8 = (uint8_t)((rop3 >> 16) & 0xFFu);
+            uint8_t pat = (uint8_t)(pattern & 0xFFu);
+            for (int32_t y = 0; y < h; ++y) {
+                uint32_t drow = (uint32_t)((int32_t)dst_va + y * dst_pitch);
+                uint32_t srow = (uint32_t)((int32_t)src_va + y * src_pitch);
+                if (drow + (uint32_t)w > cpu->mem_size) break;
+                if (rop8 == 0xCCu && src_va && srow + (uint32_t)w <= cpu->mem_size) {
+                    memcpy(cpu->mem + drow, cpu->mem + srow, (size_t)w);
+                } else if (rop8 == 0xF0u) {
+                    memset(cpu->mem + drow, pat, (size_t)w);
+                } else if (rop8 == 0x00u) {
+                    memset(cpu->mem + drow, 0, (size_t)w);
+                } else if (rop8 == 0xFFu) {
+                    memset(cpu->mem + drow, 0xFF, (size_t)w);
+                } else {
+                    for (int32_t x = 0; x < w; ++x) {
+                        uint8_t d = cpu->mem[drow + (uint32_t)x];
+                        uint8_t s = (src_va && srow + (uint32_t)x < cpu->mem_size) ? cpu->mem[srow + (uint32_t)x] : 0u;
+                        uint8_t out = 0u;
+                        if (rop8 & 0x01u) out |= (uint8_t)(~pat & ~s & ~d);
+                        if (rop8 & 0x02u) out |= (uint8_t)(~pat & ~s &  d);
+                        if (rop8 & 0x04u) out |= (uint8_t)(~pat &  s & ~d);
+                        if (rop8 & 0x08u) out |= (uint8_t)(~pat &  s &  d);
+                        if (rop8 & 0x10u) out |= (uint8_t)( pat & ~s & ~d);
+                        if (rop8 & 0x20u) out |= (uint8_t)( pat & ~s &  d);
+                        if (rop8 & 0x40u) out |= (uint8_t)( pat &  s & ~d);
+                        if (rop8 & 0x80u) out |= (uint8_t)( pat &  s &  d);
+                        cpu->mem[drow + (uint32_t)x] = out;
+                    }
+                }
+            }
+        }
+        cpu->eax = 1u;
+        cpu->esp += 36u; /* stdcall: 8 args + retaddr */
+        return;
+    }
+
+    /* Native fast-path for MSVC __chkstk (storm.dll + StarCraft.exe) */
+    if (addr == 0x01028250u || addr == 0x004b7da0u) {
+        cpu->esp = (cpu->esp + 4u) - cpu->eax;
+        return;
+    }
+
+    /* Disable storm.dll async CD read-ahead thread (0x010101f0) so MPQ reads stay synchronous */
+    if (addr == 0x010101f0u) {
+        cpu->eax = 0u;
+        cpu->esp += 32u;
+        return;
+    }
+
+    /* SFileOpenArchive(name, prio, flags, phMpq): clear CD-ROM async flag so Install.exe reads synchronously */
+    if (addr == 0x01012ad0u) {
+        uint32_t fl = mem_r32(cpu, cpu->esp + 12u);
+        if (fl & 1u) mem_w32(cpu, cpu->esp + 12u, fl & ~1u);
+    }
+
+    /* Retail CD mode (not Spawn): allow StarCraft to open D:\Install.exe */
+    if (addr == 0x0045c690u) {
+        cpu->eax = 0u;
+        cpu->esp += 4u;
+        return;
+    }
+
     if (addr == 0x004c90c0u) {
         fprintf(stderr, "[sc] FATAL_ERROR(msg=\"%s\", err=0x%08x)\n",
                 (cpu->ecx && cpu->ecx < cpu->mem_size) ? (const char *)(cpu->mem + cpu->ecx) : "?",
@@ -432,8 +552,12 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
         else hi = mid;
     }
 
-    fprintf(stderr, "[recomp] UNKNOWN CALL TARGET 0x%08x (esp=0x%08x, ret=0x%08x)\n",
+    fprintf(stderr, "[recomp] UNKNOWN CALL TARGET 0x%08x (esp=0x%08x, ret=0x%08x) recent:",
             addr, cpu->esp, mem_r32(cpu, cpu->esp));
+    for (uint32_t k = 8; k > 0; --k) {
+        fprintf(stderr, " 0x%08x", g_call_ring[(g_call_ring_pos - k) & 15u]);
+    }
+    fprintf(stderr, "\n");
     cpu->halted = 1;
     cpu->exit_code = 2;
 }

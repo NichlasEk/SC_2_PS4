@@ -21,6 +21,7 @@ extern uint32_t recomp_ddraw_enumerate_ex_a(RecompCpu *cpu, uint32_t cb, uint32_
 extern uint32_t recomp_ddraw_create_ex(RecompCpu *cpu, uint32_t guid, uint32_t ppdd, uint32_t iid, uint32_t unk);
 extern uint32_t recomp_dinput_create_ex(RecompCpu *cpu, uint32_t hinst, uint32_t ver, uint32_t riid, uint32_t ppdi, uint32_t unk);
 extern uint32_t recomp_co_create_instance(RecompCpu *cpu, uint32_t clsid, uint32_t unk, uint32_t ctx, uint32_t riid, uint32_t ppv);
+extern uint32_t recomp_dsound_create(RecompCpu *cpu, uint32_t lpcGuid, uint32_t ppDS, uint32_t pUnkOuter);
 extern uint32_t recomp_audiere_open_device(RecompCpu *cpu, uint32_t name, uint32_t params);
 extern uint32_t recomp_audiere_open_sample_source(RecompCpu *cpu, uint32_t filename, uint32_t fmt);
 extern uint32_t recomp_audiere_open_sound(RecompCpu *cpu, uint32_t dev, uint32_t src, uint32_t streaming);
@@ -249,6 +250,34 @@ static uint32_t g_wndproc_va = 0;
 static uint32_t g_hwnd = 0x50000001u;
 static uint32_t g_peek_count = 0;
 
+/* Real Win32 message queue for PostMessageA / PeekMessageA / GetMessageA */
+typedef struct WinMsg {
+    uint32_t hwnd;
+    uint32_t msg;
+    uint32_t wp;
+    uint32_t lp;
+} WinMsg;
+#define WIN_MSG_Q_SIZE 256
+static WinMsg g_msg_q[WIN_MSG_Q_SIZE];
+static uint32_t g_msg_head = 0, g_msg_tail = 0;
+
+void recomp_post_win32_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    uint32_t next = (g_msg_tail + 1u) % WIN_MSG_Q_SIZE;
+    if (next == g_msg_head) return;
+    g_msg_q[g_msg_tail].hwnd = hwnd ? hwnd : g_hwnd;
+    g_msg_q[g_msg_tail].msg = msg;
+    g_msg_q[g_msg_tail].wp = wp;
+    g_msg_q[g_msg_tail].lp = lp;
+    g_msg_tail = next;
+}
+
+static int pop_win32_msg(WinMsg *out, int remove) {
+    if (g_msg_head == g_msg_tail) return 0;
+    *out = g_msg_q[g_msg_head];
+    if (remove) g_msg_head = (g_msg_head + 1u) % WIN_MSG_Q_SIZE;
+    return 1;
+}
+
 static void ensure_process_strings(RecompCpu *cpu) {
     if (g_cmdline_va == 0) {
         const char *cmd = "\"StarCraft.exe\"";
@@ -304,6 +333,11 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     if (strcmp(name, "DirectInputCreateEx") == 0) {
         uint32_t r = recomp_dinput_create_ex(cpu, arg32(cpu, 0), arg32(cpu, 1), arg32(cpu, 2), arg32(cpu, 3), arg32(cpu, 4));
         stdcall_ret(cpu, 5, r);
+        return;
+    }
+    if (strcmp(name, "DirectSoundCreate") == 0) {
+        uint32_t r = recomp_dsound_create(cpu, arg32(cpu, 0), arg32(cpu, 1), arg32(cpu, 2));
+        stdcall_ret(cpu, 3, r);
         return;
     }
     if (strcmp(name, "CoCreateInstance") == 0) {
@@ -474,9 +508,10 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     }
     if (strcmp(name, "GetDriveTypeA") == 0) {
         uint32_t p = arg32(cpu, 0);
+        uint32_t ret_va = mem_r32(cpu, cpu->esp);
         const char *drv = (p && p < cpu->mem_size) ? (const char *)(cpu->mem + p) : "";
-        uint32_t dt = (drv[0] == 'D' || drv[0] == 'd') ? 5u : 3u; /* D: = DRIVE_CDROM, others = DRIVE_FIXED */
-        fprintf(stderr, "[win32] GetDriveTypeA(\"%s\") -> %u\n", drv, dt);
+        /* Report D: as DRIVE_CDROM (5) to StarCraft.exe, but DRIVE_FIXED (3) to storm.dll so MPQ reads are synchronous */
+        uint32_t dt = ((drv[0] == 'D' || drv[0] == 'd') && ret_va < 0x01000000u) ? 5u : 3u;
         stdcall_ret(cpu, 1, dt);
         return;
     }
@@ -846,8 +881,31 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     }
     if (strcmp(name, "CoInitialize") == 0) { stdcall_ret(cpu, 1, 0); return; }
     if (strcmp(name, "CoUninitialize") == 0) { stdcall_ret(cpu, 0, 0); return; }
-    if (strcmp(name, "RegOpenKeyExA") == 0) { stdcall_ret(cpu, 5, 2); return; }
-    if (strcmp(name, "RegQueryValueExA") == 0) { stdcall_ret(cpu, 6, 2); return; }
+    if (strcmp(name, "RegOpenKeyExA") == 0) {
+        uint32_t pout = arg32(cpu, 4);
+        if (pout) mem_w32(cpu, pout, 0x50000001u);
+        stdcall_ret(cpu, 5, 0);
+        return;
+    }
+    if (strcmp(name, "RegQueryValueExA") == 0) {
+        uint32_t pname = arg32(cpu, 1), ptype = arg32(cpu, 3), pdata = arg32(cpu, 4), psize = arg32(cpu, 5);
+        const char *vname = (pname && pname < cpu->mem_size) ? (const char *)(cpu->mem + pname) : "";
+        const char *val = NULL;
+        if (strcasecmp(vname, "InstallPath") == 0 || strcasecmp(vname, "Program") == 0) val = "C:\\StarCraft";
+        else if (strcasecmp(vname, "StarCD") == 0) val = "D:";
+        if (val) {
+            uint32_t need = (uint32_t)strlen(val) + 1u;
+            if (ptype) mem_w32(cpu, ptype, 1u); /* REG_SZ */
+            if (pdata && psize && mem_r32(cpu, psize) >= need) {
+                memcpy(cpu->mem + pdata, val, need);
+            }
+            if (psize) mem_w32(cpu, psize, need);
+            stdcall_ret(cpu, 6, 0);
+            return;
+        }
+        stdcall_ret(cpu, 6, 2);
+        return;
+    }
     if (strcmp(name, "RegCloseKey") == 0) { stdcall_ret(cpu, 1, 0); return; }
     if (strcmp(name, "lstrcpyA") == 0) {
         uint32_t d = arg32(cpu, 0), s = arg32(cpu, 1);
@@ -894,6 +952,11 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         uint32_t title = arg32(cpu, 2);
         fprintf(stderr, "[win32] CreateWindowExA(\"%s\") -> 0x%08x\n",
                 title ? (const char *)(cpu->mem + title) : "", g_hwnd);
+        /* Enqueue initial focus/activation messages so StarCraft knows window is active */
+        recomp_post_win32_msg(g_hwnd, 0x001Cu, 1u, 0u); /* WM_ACTIVATEAPP (TRUE) */
+        recomp_post_win32_msg(g_hwnd, 0x0006u, 1u, 0u); /* WM_ACTIVATE (WA_ACTIVE) */
+        recomp_post_win32_msg(g_hwnd, 0x0007u, 0u, 0u); /* WM_SETFOCUS */
+        recomp_post_win32_msg(g_hwnd, 0x000Fu, 0u, 0u); /* WM_PAINT */
         stdcall_ret(cpu, 12, g_hwnd);
         return;
     }
@@ -908,7 +971,7 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         uint32_t rc = arg32(cpu, 1);
         if (rc) {
             mem_w32(cpu, rc + 0, 0); mem_w32(cpu, rc + 4, 0);
-            mem_w32(cpu, rc + 8, 854); mem_w32(cpu, rc + 12, 480);
+            mem_w32(cpu, rc + 8, 640); mem_w32(cpu, rc + 12, 480);
         }
         stdcall_ret(cpu, 2, 1);
         return;
@@ -939,8 +1002,18 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         uint32_t pmsg = arg32(cpu, 0);
         uint32_t wremove = arg32(cpu, 4);
         uint32_t vk = 0; int dn = 0;
+        WinMsg wm;
         g_peek_count++;
         hal_poll_input(NULL);
+        if (pmsg && pop_win32_msg(&wm, (wremove & 1u) != 0)) {
+            memset(cpu->mem + pmsg, 0, 28);
+            mem_w32(cpu, pmsg + 0, wm.hwnd);
+            mem_w32(cpu, pmsg + 4, wm.msg);
+            mem_w32(cpu, pmsg + 8, wm.wp);
+            mem_w32(cpu, pmsg + 12, wm.lp);
+            stdcall_ret(cpu, 5, 1);
+            return;
+        }
         if (pmsg && hal_pop_win32_key(&vk, &dn, (wremove & 1u) != 0)) {
             memset(cpu->mem + pmsg, 0, 28);
             mem_w32(cpu, pmsg + 0, g_hwnd);
@@ -955,14 +1028,21 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     if (strcmp(name, "GetMessageA") == 0) {
         uint32_t pmsg = arg32(cpu, 0);
         uint32_t vk = 0; int dn = 0;
+        WinMsg wm;
         hal_poll_input(NULL);
         if (pmsg) {
             memset(cpu->mem + pmsg, 0, 28);
-            mem_w32(cpu, pmsg + 0, g_hwnd);
-            if (hal_pop_win32_key(&vk, &dn, 1)) {
+            if (pop_win32_msg(&wm, 1)) {
+                mem_w32(cpu, pmsg + 0, wm.hwnd);
+                mem_w32(cpu, pmsg + 4, wm.msg);
+                mem_w32(cpu, pmsg + 8, wm.wp);
+                mem_w32(cpu, pmsg + 12, wm.lp);
+            } else if (hal_pop_win32_key(&vk, &dn, 1)) {
+                mem_w32(cpu, pmsg + 0, g_hwnd);
                 mem_w32(cpu, pmsg + 4, dn ? 0x0100u : 0x0101u);
                 mem_w32(cpu, pmsg + 8, vk);
             } else {
+                mem_w32(cpu, pmsg + 0, g_hwnd);
                 mem_w32(cpu, pmsg + 4, 0x0000u); /* WM_NULL */
             }
         }

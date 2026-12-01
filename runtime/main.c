@@ -112,9 +112,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Call storm.dll DllMain(hinstDLL, DLL_PROCESS_ATTACH=1, lpvReserved=0) (stdcall) */
+    /* Call storm.dll DllMain(hinstDLL, DLL_PROCESS_ATTACH=1, lpvReserved=1 for static import!) */
     fprintf(stderr, "[recomp] Calling storm.dll DllMain @ 0x%08x...\n", storm_entry);
-    push32(&cpu, 0u);
+    push32(&cpu, 1u);
     push32(&cpu, 1u);
     push32(&cpu, RECOMP_STORM_BASE);
     push32(&cpu, RECOMP_RETURN_SENTINEL);

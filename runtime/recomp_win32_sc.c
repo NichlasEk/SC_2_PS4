@@ -11,7 +11,7 @@
 
 extern int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int for_write);
 extern FILE *recomp_get_file_by_handle(uint32_t h);
-extern uint32_t recomp_get_wndproc(void);
+extern void recomp_post_win32_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 
 static inline uint32_t sc_arg32(const RecompCpu *cpu, int idx) {
     return mem_r32(cpu, cpu->esp + 4u + (uint32_t)idx * 4u);
@@ -354,11 +354,11 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "SetEvent") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
     if (strcmp(name, "WaitForMultipleObjects") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
     if (strcmp(name, "CreateThread") == 0) {
-        uint32_t tid_ptr = sc_arg32(cpu, 5);
+        uint32_t start = sc_arg32(cpu, 2), param = sc_arg32(cpu, 3), tid_ptr = sc_arg32(cpu, 5);
         if (tid_ptr) mem_w32(cpu, tid_ptr, 1002u);
-        fprintf(stderr, "[win32] CreateThread(start=0x%08x, param=0x%08x) -> stub handle\n",
-                sc_arg32(cpu, 2), sc_arg32(cpu, 3));
-        sc_stdcall_ret(cpu, 6, 0x42000001u);
+        fprintf(stderr, "[win32] CreateThread(start=0x%08x, param=0x%08x)\n", start, param);
+        /* Return 0 for storm.dll CD async reader so it falls back to synchronous reading */
+        sc_stdcall_ret(cpu, 6, (start == 0x01010660u) ? 0u : 0x42000001u);
         return 1;
     }
     if (strcmp(name, "GetFileSize") == 0) {
@@ -430,11 +430,14 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     }
     if (strcmp(name, "SetFileAttributesA") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
     if (strcmp(name, "GetDiskFreeSpaceA") == 0) {
+        uint32_t root = sc_arg32(cpu, 0);
+        const char *rstr = (root && root < cpu->mem_size) ? (const char *)(cpu->mem + root) : "";
+        int is_cd = (rstr[0] == 'D' || rstr[0] == 'd');
         uint32_t spc = sc_arg32(cpu, 1), bps = sc_arg32(cpu, 2), fc = sc_arg32(cpu, 3), tc = sc_arg32(cpu, 4);
-        if (spc) mem_w32(cpu, spc, 8);
-        if (bps) mem_w32(cpu, bps, 512);
-        if (fc)  mem_w32(cpu, fc, 65535);
-        if (tc)  mem_w32(cpu, tc, 65535);
+        if (spc) mem_w32(cpu, spc, is_cd ? 1u : 8u);
+        if (bps) mem_w32(cpu, bps, is_cd ? 2048u : 512u);
+        if (fc)  mem_w32(cpu, fc, is_cd ? 0u : 65535u);
+        if (tc)  mem_w32(cpu, tc, is_cd ? 326450u : 65535u);
         sc_stdcall_ret(cpu, 5, 1);
         return 1;
     }
@@ -446,8 +449,16 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         return 1;
     }
     if (strcmp(name, "GetVolumeInformationA") == 0) {
+        uint32_t root = sc_arg32(cpu, 0);
+        const char *rstr = (root && root < cpu->mem_size) ? (const char *)(cpu->mem + root) : "";
+        int is_cd = (rstr[0] == 'D' || rstr[0] == 'd');
         uint32_t vname = sc_arg32(cpu, 1), vlen = sc_arg32(cpu, 2);
-        if (vname && vlen > 10) snprintf((char *)(cpu->mem + vname), vlen, "STARCRAFT");
+        uint32_t mcl = sc_arg32(cpu, 4), fsf = sc_arg32(cpu, 5);
+        uint32_t fsname = sc_arg32(cpu, 6), fslen = sc_arg32(cpu, 7);
+        if (vname && vlen > 10) snprintf((char *)(cpu->mem + vname), vlen, is_cd ? "STARCRAFT" : "LOCAL");
+        if (mcl) mem_w32(cpu, mcl, 255u);
+        if (fsf) mem_w32(cpu, fsf, 0u);
+        if (fsname && fslen > 5) snprintf((char *)(cpu->mem + fsname), fslen, is_cd ? "CDFS" : "FAT32");
         sc_stdcall_ret(cpu, 8, 1);
         return 1;
     }
@@ -684,7 +695,11 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     }
     if (strcmp(name, "SetTimer") == 0) { sc_stdcall_ret(cpu, 4, sc_arg32(cpu, 1) ? sc_arg32(cpu, 1) : 1u); return 1; }
     if (strcmp(name, "KillTimer") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
-    if (strcmp(name, "PostMessageA") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "PostMessageA") == 0) {
+        recomp_post_win32_msg(sc_arg32(cpu, 0), sc_arg32(cpu, 1), sc_arg32(cpu, 2), sc_arg32(cpu, 3));
+        sc_stdcall_ret(cpu, 4, 1);
+        return 1;
+    }
     if (strcmp(name, "SendMessageA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
     if (strcmp(name, "CallWindowProcA") == 0) {
         uint32_t proc = sc_arg32(cpu, 0), hwnd = sc_arg32(cpu, 1), msg = sc_arg32(cpu, 2), wp = sc_arg32(cpu, 3), lp = sc_arg32(cpu, 4);
@@ -830,6 +845,38 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "GetRegionData") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
     if (strcmp(name, "RectInRegion") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
     if (strcmp(name, "GdiFlush") == 0) { sc_stdcall_ret(cpu, 0, 1); return 1; }
+
+    /* ======================================================================
+     * smackw32.dll (clean 1-frame stub -> skips cinematics cleanly to menu)
+     * ====================================================================== */
+    if (strcasecmp(dll, "smackw32.dll") == 0) {
+        int nargs = 0;
+        const char *at = strrchr(name, '@');
+        if (at && at[1] >= '0' && at[1] <= '9') nargs = atoi(at + 1) / 4;
+        uint32_t ret = 0u;
+        if (strcmp(name, "_SmackSoundUseDirectSound@4") == 0) {
+            ret = 1u;
+        } else if (strcmp(name, "_SmackOpen@12") == 0) {
+            uint32_t smk = recomp_heap_alloc(cpu, 512, 1);
+            if (smk) {
+                mem_w32(cpu, smk + 4u, 640u);  /* Width */
+                mem_w32(cpu, smk + 8u, 480u);  /* Height */
+                mem_w32(cpu, smk + 12u, 1u);   /* Frames = 1 */
+                mem_w32(cpu, smk + 16u, 16u);  /* MSPerFrame */
+            }
+            ret = smk;
+        } else if (strcmp(name, "_SmackBufferOpen@24") == 0) {
+            ret = recomp_heap_alloc(cpu, 128, 1);
+        } else if (strcmp(name, "_SmackNextFrame@4") == 0) {
+            uint32_t smk = sc_arg32(cpu, 0);
+            if (smk && smk + 40u < cpu->mem_size) {
+                mem_w32(cpu, smk + 32u, mem_r32(cpu, smk + 32u) + 1u); /* FrameNum++ */
+            }
+            ret = 0u;
+        }
+        sc_stdcall_ret(cpu, nargs, ret);
+        return 1;
+    }
 
     /* ======================================================================
      * VERSION.dll / SHELL32.dll / comdlg32.dll

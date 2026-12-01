@@ -1006,6 +1006,9 @@ def discover_and_lift(pe_specs, out_dir: Path, num_chunks: int = 16):
             return (addr & 0xF) == 0 or prev_b in (0xC3, 0xCC, 0x90)
         if addr in covered_bytes:
             return False
+        prev_b = image[off - 1]
+        if (addr & 0xF) == 0 and prev_b in (0x90, 0xCC, 0xC3):
+            return True
         b0, b1, b2 = image[off], image[off + 1], image[off + 2]
         if b0 == 0x55 and b1 == 0x8B and b2 == 0xEC: return True
         if b0 == 0x6A and b1 == 0xFF and b2 == 0x68: return True

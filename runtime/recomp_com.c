@@ -27,7 +27,9 @@ enum {
     IFACE_AUDIERE_STREAM = 9,
     IFACE_AUDIERE_SOURCE = 10,
     IFACE_DS3D_LISTENER  = 11,
-    IFACE_COUNT   = 12
+    IFACE_DDPAL          = 12,
+    IFACE_DDCLIP         = 13,
+    IFACE_COUNT          = 14
 };
 
 extern int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int for_write);
@@ -37,6 +39,8 @@ extern int recomp_resolve_game_path(const char *win_path, char *out, size_t out_
 static uint32_t g_vtables[IFACE_COUNT];
 static uint32_t g_primary_backbuf = 0;
 static uint32_t g_primary_surf = 0;
+static uint32_t g_active_palette = 0;
+static uint8_t  g_dd_palette[256][4];
 static int g_quiet_log = 0;
 
 /* 3D DirectSound spatialization state */
@@ -154,7 +158,15 @@ static void upload_surface_to_hal(RecompCpu *cpu, uint32_t surf) {
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t *row = cpu->mem + pixels + y * pitch;
         uint8_t *dst = rgba + (size_t)y * (size_t)w * 4u;
-        if (bpp == 16) {
+        if (bpp == 8) {
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t idx = row[x];
+                dst[x * 4u + 0] = g_dd_palette[idx][0];
+                dst[x * 4u + 1] = g_dd_palette[idx][1];
+                dst[x * 4u + 2] = g_dd_palette[idx][2];
+                dst[x * 4u + 3] = 255;
+            }
+        } else if (bpp == 16) {
             for (uint32_t x = 0; x < w; ++x) {
                 uint16_t p;
                 memcpy(&p, row + x * 2u, 2);
@@ -355,6 +367,14 @@ static void blit_surface_rect(RecompCpu *cpu, uint32_t dst, int dx, int dy,
 }
 
 /* Audiere Ogg music factory — all objects must be valid COM objects inside arena */
+uint32_t recomp_dsound_create(RecompCpu *cpu, uint32_t lpcGuid, uint32_t ppDS, uint32_t pUnkOuter) {
+    (void)lpcGuid; (void)pUnkOuter;
+    uint32_t ds = make_com_object(cpu, IFACE_DSOUND, 32);
+    if (ppDS) mem_w32(cpu, ppDS, ds);
+    fprintf(stderr, "[dsound] DirectSoundCreate -> 0x%08x\n", ds);
+    return 0; /* DS_OK */
+}
+
 uint32_t recomp_audiere_open_device(RecompCpu *cpu, uint32_t name, uint32_t params) {
     (void)name; (void)params;
     uint32_t dev = make_com_object(cpu, IFACE_AUDIERE_STREAM, 32);
@@ -448,16 +468,43 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 stdcall_ret(cpu, 3, 0);
                 return;
             }
+            case 4: { /* CreateClipper(this, dwFlags, lplpDDClipper, pUnkOuter) */
+                uint32_t ppclip = arg32(cpu, 2);
+                uint32_t clip = make_com_object(cpu, IFACE_DDCLIP, 16);
+                if (ppclip) mem_w32(cpu, ppclip, clip);
+                stdcall_ret(cpu, 4, 0); return;
+            }
+            case 5: { /* CreatePalette(this, dwFlags, lpColorTable, lplpDDPalette, pUnkOuter) */
+                uint32_t lpTable = arg32(cpu, 2), ppPal = arg32(cpu, 3);
+                uint32_t pal = make_com_object(cpu, IFACE_DDPAL, 16);
+                if (lpTable && lpTable + 1024u < cpu->mem_size) {
+                    for (uint32_t i = 0; i < 256u; ++i) {
+                        g_dd_palette[i][0] = cpu->mem[lpTable + i * 4u + 0];
+                        g_dd_palette[i][1] = cpu->mem[lpTable + i * 4u + 1];
+                        g_dd_palette[i][2] = cpu->mem[lpTable + i * 4u + 2];
+                        g_dd_palette[i][3] = 255;
+                    }
+                }
+                g_active_palette = pal;
+                if (ppPal) mem_w32(cpu, ppPal, pal);
+                stdcall_ret(cpu, 5, 0); return;
+            }
             case 6: {
                 uint32_t pdesc = arg32(cpu, 1), ppsurf = arg32(cpu, 2);
-                uint32_t h = pdesc ? mem_r32(cpu, pdesc + 8) : 480;
-                uint32_t w = pdesc ? mem_r32(cpu, pdesc + 12) : 640;
-                uint32_t bpp = (pdesc && mem_r32(cpu, pdesc + 84)) ? mem_r32(cpu, pdesc + 84) : 16;
+                uint32_t flags = pdesc ? mem_r32(cpu, pdesc + 4) : 0;
+                uint32_t h = (pdesc && (flags & 0x2u)) ? mem_r32(cpu, pdesc + 8) : 480;
+                uint32_t w = (pdesc && (flags & 0x4u)) ? mem_r32(cpu, pdesc + 12) : 640;
+                uint32_t bpp = (pdesc && (flags & 0x1000u) && mem_r32(cpu, pdesc + 84)) ? mem_r32(cpu, pdesc + 84) : 8;
                 uint32_t caps = pdesc ? mem_r32(cpu, pdesc + 104) : 0;
                 uint32_t surf = create_surface_obj(cpu, w, h, bpp);
                 if (caps & 0x200u) g_primary_surf = surf; /* DDSCAPS_PRIMARYSURFACE */
-                if (pdesc && mem_r32(cpu, pdesc + 72) == 32 && mem_r32(cpu, pdesc + 84) != 0) {
+                if (pdesc && (flags & 0x1000u) && mem_r32(cpu, pdesc + 72) == 32 && mem_r32(cpu, pdesc + 84) != 0) {
                     memcpy(cpu->mem + surf + 36, cpu->mem + pdesc + 72, 32);
+                } else if (bpp == 8) {
+                    memset(cpu->mem + surf + 36, 0, 32);
+                    mem_w32(cpu, surf + 36 + 0, 32);
+                    mem_w32(cpu, surf + 36 + 4, 0x20u); /* DDPF_PALETTEINDEXED8 */
+                    mem_w32(cpu, surf + 36 + 12, 8);
                 } else {
                     mem_w32(cpu, surf + 36 + 0, 32);
                     mem_w32(cpu, surf + 36 + 4, 0x40u);
@@ -468,6 +515,7 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                     mem_w32(cpu, surf + 36 + 28, 0u);
                 }
                 if (ppsurf) mem_w32(cpu, ppsurf, surf);
+                fprintf(stderr, "[ddraw] CreateSurface(%ux%ux%u, caps=0x%x) -> 0x%08x\n", w, h, bpp, caps, surf);
                 stdcall_ret(cpu, 4, 0);
                 return;
             }
@@ -525,18 +573,28 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 }
                 stdcall_ret(cpu, 3, 0); return;
             }
-            case 12: {
+            case 12: { /* GetDisplayMode */
                 uint32_t ddsd = arg32(cpu, 1);
-                if (ddsd) { mem_w32(cpu, ddsd + 8, 480); mem_w32(cpu, ddsd + 12, 854); mem_w32(cpu, ddsd + 84, 16); }
+                if (ddsd) {
+                    mem_w32(cpu, ddsd + 4, 0x0000100Eu);
+                    mem_w32(cpu, ddsd + 8, 480);
+                    mem_w32(cpu, ddsd + 12, 640);
+                    mem_w32(cpu, ddsd + 16, 640);
+                    mem_w32(cpu, ddsd + 72, 32);
+                    mem_w32(cpu, ddsd + 76, 0x20u); /* DDPF_PALETTEINDEXED8 */
+                    mem_w32(cpu, ddsd + 84, 8);
+                }
                 stdcall_ret(cpu, 2, 0); return;
             }
             case 19: stdcall_ret(cpu, 1, 0); return;
             case 20: stdcall_ret(cpu, 3, 0); return;
-            case 21: {
-                uint32_t w = arg32(cpu, 1), h = arg32(cpu, 2);
+            case 21: { /* IDirectDraw1::SetDisplayMode(this, w, h, bpp) */
+                uint32_t w = arg32(cpu, 1), h = arg32(cpu, 2), bpp = arg32(cpu, 3);
+                fprintf(stderr, "[ddraw] SetDisplayMode(%ux%ux%u)\n", w, h, bpp);
                 if (w > 0 && h > 0) hal_set_viewport(0, 0, (int)w, (int)h);
-                stdcall_ret(cpu, 6, 0); return;
+                stdcall_ret(cpu, 4, 0); return;
             }
+            case 22: stdcall_ret(cpu, 3, 0); return; /* WaitForVerticalBlank */
             case 23: {
                 uint32_t pt = arg32(cpu, 2), pf = arg32(cpu, 3);
                 if (pt) mem_w32(cpu, pt, 64u << 20);
@@ -839,7 +897,13 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 }
                 stdcall_ret(cpu, 5, 0); return;
             }
-            case 27: stdcall_ret(cpu, 1, 0); return;
+            case 19: { /* GetPalette */
+                uint32_t ppp = arg32(cpu, 1);
+                if (ppp) mem_w32(cpu, ppp, g_active_palette);
+                stdcall_ret(cpu, 2, 0); return;
+            }
+            case 27: stdcall_ret(cpu, 1, 0); return; /* Restore */
+            case 28: stdcall_ret(cpu, 2, 0); return; /* SetClipper */
             case 29: { /* SetColorKey(this, flags, pKey) */
                 uint32_t pkey = arg32(cpu, 2);
                 if (pkey) {
@@ -852,8 +916,19 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 }
                 stdcall_ret(cpu, 3, 0); return;
             }
+            case 31: { /* SetPalette */
+                g_active_palette = arg32(cpu, 1);
+                stdcall_ret(cpu, 2, 0); return;
+            }
             case 32: { /* Unlock(this, rc) */
                 upload_surface_to_hal(cpu, self);
+                if (self == g_primary_surf) {
+                    hal_draw_backbuffer_2d(mem_r32(cpu, self + 68));
+                    if (hal_present()) {
+                        cpu->halted = 1;
+                        cpu->exit_code = 0;
+                    }
+                }
                 stdcall_ret(cpu, 2, 0); return;
             }
             case 36: {
@@ -861,6 +936,62 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 if (pp) mem_w32(cpu, pp, make_com_object(cpu, IFACE_DDRAW7, 64));
                 stdcall_ret(cpu, 2, 0); return;
             }
+        }
+    }
+
+    /* ---- IDirectDrawPalette ---- */
+    if (iface == IFACE_DDPAL) {
+        switch (slot) {
+            case 3: { /* GetCaps */
+                uint32_t pc = arg32(cpu, 1);
+                if (pc) mem_w32(cpu, pc, 0x04u); /* DDPCAPS_8BIT */
+                stdcall_ret(cpu, 2, 0); return;
+            }
+            case 4: { /* GetEntries(this, flags, base, count, lpEntries) */
+                uint32_t base = arg32(cpu, 2), cnt = arg32(cpu, 3), out = arg32(cpu, 4);
+                if (out) {
+                    for (uint32_t i = 0; i < cnt && base + i < 256u; ++i) {
+                        cpu->mem[out + i * 4u + 0] = g_dd_palette[base + i][0];
+                        cpu->mem[out + i * 4u + 1] = g_dd_palette[base + i][1];
+                        cpu->mem[out + i * 4u + 2] = g_dd_palette[base + i][2];
+                        cpu->mem[out + i * 4u + 3] = 0;
+                    }
+                }
+                stdcall_ret(cpu, 5, 0); return;
+            }
+            case 5: stdcall_ret(cpu, 4, 0); return; /* Initialize */
+            case 6: { /* SetEntries(this, flags, start, count, lpEntries) */
+                uint32_t start = arg32(cpu, 2), cnt = arg32(cpu, 3), src = arg32(cpu, 4);
+                if (src) {
+                    for (uint32_t i = 0; i < cnt && start + i < 256u; ++i) {
+                        g_dd_palette[start + i][0] = cpu->mem[src + i * 4u + 0];
+                        g_dd_palette[start + i][1] = cpu->mem[src + i * 4u + 1];
+                        g_dd_palette[start + i][2] = cpu->mem[src + i * 4u + 2];
+                        g_dd_palette[start + i][3] = 255;
+                    }
+                    if (g_primary_surf) {
+                        upload_surface_to_hal(cpu, g_primary_surf);
+                        hal_draw_backbuffer_2d(mem_r32(cpu, g_primary_surf + 68));
+                        if (hal_present()) {
+                            cpu->halted = 1;
+                            cpu->exit_code = 0;
+                        }
+                    }
+                }
+                stdcall_ret(cpu, 5, 0); return;
+            }
+        }
+    }
+
+    /* ---- IDirectDrawClipper ---- */
+    if (iface == IFACE_DDCLIP) {
+        switch (slot) {
+            case 3: stdcall_ret(cpu, 4, 0); return; /* GetClipList */
+            case 4: stdcall_ret(cpu, 2, 0); return; /* GetHWnd */
+            case 5: stdcall_ret(cpu, 3, 0); return; /* Initialize */
+            case 6: stdcall_ret(cpu, 2, 0); return; /* IsClipListChanged */
+            case 7: stdcall_ret(cpu, 3, 0); return; /* SetClipList */
+            case 8: stdcall_ret(cpu, 3, 0); return; /* SetHWnd */
         }
     }
 
