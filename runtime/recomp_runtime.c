@@ -644,6 +644,21 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
     }
 
     /* Native fast-path for MSVC __chkstk (storm.dll + StarCraft.exe) */
+    /* Native fast-path for StarCraft.exe MSVC memmove (0x004b7dd0, cdecl):
+     * avoids lifted disassembly desync in MSVC's backward-overlap jump table,
+     * which corrupted StarCraft's unitFinderX/Y arrays (breaking unit selection & pathing!). */
+    if (addr == 0x004b7dd0u) {
+        uint32_t dst = mem_r32(cpu, cpu->esp + 4u);
+        uint32_t src = mem_r32(cpu, cpu->esp + 8u);
+        uint32_t n   = mem_r32(cpu, cpu->esp + 12u);
+        if (n > 0u && dst && src && dst + n <= cpu->mem_size && src + n <= cpu->mem_size) {
+            memmove(cpu->mem + dst, cpu->mem + src, n);
+        }
+        cpu->eax = dst;
+        cpu->esp += 4u;
+        return;
+    }
+
     if (addr == 0x01028250u || addr == 0x004b7da0u) {
         cpu->esp = (cpu->esp + 4u) - cpu->eax;
         return;
