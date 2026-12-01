@@ -519,10 +519,111 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         return 1;
     }
     if (strcmp(name, "FormatMessageA") == 0) { sc_stdcall_ret(cpu, 7, 0); return 1; }
-    if (strcmp(name, "FindResourceA") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
-    if (strcmp(name, "LoadResource") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
-    if (strcmp(name, "LockResource") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
-    if (strcmp(name, "SizeofResource") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    /* CryptoAPI (storm.dll SNP/MPQ signature verification) */
+    if (strcmp(name, "CryptAcquireContextA") == 0) {
+        uint32_t ph = sc_arg32(cpu, 0);
+        if (ph) mem_w32(cpu, ph, 0x71000001u);
+        sc_stdcall_ret(cpu, 5, 1);
+        return 1;
+    }
+    if (strcmp(name, "CryptCreateHash") == 0) {
+        uint32_t ph = sc_arg32(cpu, 4);
+        if (ph) mem_w32(cpu, ph, 0x71000002u);
+        sc_stdcall_ret(cpu, 5, 1);
+        return 1;
+    }
+    if (strcmp(name, "CryptImportKey") == 0) {
+        uint32_t ph = sc_arg32(cpu, 5);
+        if (ph) mem_w32(cpu, ph, 0x71000003u);
+        sc_stdcall_ret(cpu, 6, 1);
+        return 1;
+    }
+    if (strcmp(name, "CryptHashData") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "CryptVerifySignatureA") == 0) { sc_stdcall_ret(cpu, 6, 1); return 1; }
+    if (strcmp(name, "CryptSignHashA") == 0) { sc_stdcall_ret(cpu, 6, 1); return 1; }
+    if (strcmp(name, "CryptDestroyHash") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "CryptDestroyKey") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "CryptReleaseContext") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+
+    if (strcmp(name, "FindResourceA") == 0) {
+        uint32_t hmod = sc_arg32(cpu, 0), lpname = sc_arg32(cpu, 1), lptype = sc_arg32(cpu, 2);
+        if (hmod == 0) hmod = 0x00400000u;
+        uint32_t found = 0;
+        if (hmod + 0x40u < cpu->mem_size && cpu->mem[hmod] == 'M' && cpu->mem[hmod + 1] == 'Z') {
+            uint32_t pe_off = mem_r32(cpu, hmod + 0x3Cu);
+            if (hmod + pe_off + 0x90u < cpu->mem_size && memcmp(cpu->mem + hmod + pe_off, "PE\0\0", 4) == 0) {
+                uint32_t rsrc_rva = mem_r32(cpu, hmod + pe_off + 24u + 96u + 16u);
+                if (rsrc_rva && hmod + rsrc_rva + 16u < cpu->mem_size) {
+                    uint32_t rbase = hmod + rsrc_rva;
+                    uint16_t n1 = mem_r16(cpu, rbase + 12u) + mem_r16(cpu, rbase + 14u);
+                    for (uint16_t i = 0; i < n1 && !found; ++i) {
+                        uint32_t e1_id = mem_r32(cpu, rbase + 16u + i * 8u);
+                        uint32_t e1_off = mem_r32(cpu, rbase + 16u + i * 8u + 4u);
+                        int match1 = 0;
+                        if (lptype < 0x10000u) {
+                            match1 = ((e1_id & 0x80000000u) == 0 && e1_id == lptype);
+                        } else if ((e1_id & 0x80000000u) != 0 && lptype < cpu->mem_size) {
+                            uint32_t su = rbase + (e1_id & 0x7FFFFFFFu);
+                            uint16_t slen = mem_r16(cpu, su);
+                            const char *s = (const char *)(cpu->mem + lptype);
+                            if (strlen(s) == slen) {
+                                match1 = 1;
+                                for (uint16_t k = 0; k < slen; ++k) {
+                                    uint16_t wc = mem_r16(cpu, su + 2u + k * 2u);
+                                    if (tolower((unsigned char)s[k]) != tolower((unsigned char)(wc & 0xFFu))) { match1 = 0; break; }
+                                }
+                            }
+                        }
+                        if (!match1 || !(e1_off & 0x80000000u)) continue;
+                        uint32_t d2 = rbase + (e1_off & 0x7FFFFFFFu);
+                        uint16_t n2 = mem_r16(cpu, d2 + 12u) + mem_r16(cpu, d2 + 14u);
+                        for (uint16_t j = 0; j < n2 && !found; ++j) {
+                            uint32_t e2_id = mem_r32(cpu, d2 + 16u + j * 8u);
+                            uint32_t e2_off = mem_r32(cpu, d2 + 16u + j * 8u + 4u);
+                            int match2 = 0;
+                            if (lpname < 0x10000u) {
+                                match2 = ((e2_id & 0x80000000u) == 0 && e2_id == lpname);
+                            } else if ((e2_id & 0x80000000u) != 0 && lpname < cpu->mem_size) {
+                                uint32_t su = rbase + (e2_id & 0x7FFFFFFFu);
+                                uint16_t slen = mem_r16(cpu, su);
+                                const char *s = (const char *)(cpu->mem + lpname);
+                                if (strlen(s) == slen) {
+                                    match2 = 1;
+                                    for (uint16_t k = 0; k < slen; ++k) {
+                                        uint16_t wc = mem_r16(cpu, su + 2u + k * 2u);
+                                        if (tolower((unsigned char)s[k]) != tolower((unsigned char)(wc & 0xFFu))) { match2 = 0; break; }
+                                    }
+                                }
+                            }
+                            if (!match2 || !(e2_off & 0x80000000u)) continue;
+                            uint32_t d3 = rbase + (e2_off & 0x7FFFFFFFu);
+                            uint16_t n3 = mem_r16(cpu, d3 + 12u) + mem_r16(cpu, d3 + 14u);
+                            if (n3 > 0) {
+                                uint32_t e3_off = mem_r32(cpu, d3 + 16u + 4u);
+                                found = rbase + (e3_off & 0x7FFFFFFFu);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sc_stdcall_ret(cpu, 3, found);
+        return 1;
+    }
+    if (strcmp(name, "LoadResource") == 0) {
+        uint32_t hmod = sc_arg32(cpu, 0), hres = sc_arg32(cpu, 1);
+        if (hmod == 0) hmod = 0x00400000u;
+        uint32_t va = (hres && hres + 8u <= cpu->mem_size) ? (hmod + mem_r32(cpu, hres)) : 0u;
+        sc_stdcall_ret(cpu, 2, va);
+        return 1;
+    }
+    if (strcmp(name, "LockResource") == 0) { sc_stdcall_ret(cpu, 1, sc_arg32(cpu, 0)); return 1; }
+    if (strcmp(name, "SizeofResource") == 0) {
+        uint32_t hres = sc_arg32(cpu, 1);
+        uint32_t sz = (hres && hres + 8u <= cpu->mem_size) ? mem_r32(cpu, hres + 4u) : 0u;
+        sc_stdcall_ret(cpu, 2, sz);
+        return 1;
+    }
     if (strcmp(name, "FreeResource") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
 
     /* ======================================================================

@@ -409,6 +409,8 @@ static int scode_classify(const char *loop) {
     if (strstr(loop, "W1=W2") && strstr(loop, "2 D=W")) return 3;
     if (strstr(loop, "W2=SC") && strstr(loop, "D=TW")) return 4;
     if (strstr(loop, "W2=W1") && strstr(loop, "2 D=W")) return 5;
+    if (strstr(loop, "A=S B=D") && strstr(loop, "C4=TW")) return 6;
+    if (strstr(loop, "A=D B=S") && strstr(loop, "C4=TW")) return 7;
     return 0;
 }
 
@@ -480,21 +482,23 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
                             for (uint32_t x = 0; x < xit; ++x) mem_w32(cpu, dst + x * 4u, reg_a);
                         }
                         dst = (uint32_t)((int32_t)dst + (int32_t)n + adj_d);
-                    } else if (kind == 3) { /* 1 W1=W2 W2=S W1=TW 2 D=W (horizontal 2x blended) */
-                        uint8_t prev = (src && src < cpu->mem_size) ? cpu->mem[src] : 0u;
-                        if (src && dst + xit * 2u <= cpu->mem_size && src + xit <= cpu->mem_size) {
+                    } else if (kind == 3) { /* prolog: '1 W2=S W1=W2 2 D=W', loop: '1 W1=W2 W2=S W1=TW 2 D=W' */
+                        if (src && dst + (xit + 1u) * 2u <= cpu->mem_size && src + xit + 1u <= cpu->mem_size) {
+                            uint8_t prev = cpu->mem[src];
+                            cpu->mem[dst + 0u] = prev;
+                            cpu->mem[dst + 1u] = prev;
                             for (uint32_t x = 0; x < xit; ++x) {
-                                uint8_t cur = cpu->mem[src + x];
+                                uint8_t cur = cpu->mem[src + 1u + x];
                                 uint8_t mid = (tbl && tbl + 65536u <= cpu->mem_size)
                                               ? cpu->mem[tbl + (((uint32_t)cur << 8) | prev)]
                                               : prev;
-                                cpu->mem[dst + x * 2u + 0u] = mid;
-                                cpu->mem[dst + x * 2u + 1u] = cur;
+                                cpu->mem[dst + 2u + x * 2u + 0u] = mid;
+                                cpu->mem[dst + 2u + x * 2u + 1u] = cur;
                                 prev = cur;
                             }
                         }
-                        dst = (uint32_t)((int32_t)dst + (int32_t)(xit * 2u) + adj_d);
-                        if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
+                        dst = (uint32_t)((int32_t)dst + (int32_t)((xit + 1u) * 2u) + adj_d);
+                        if (src) src = (uint32_t)((int32_t)src + (int32_t)(xit + 1u) + adj_s);
                     } else if (kind == 4) { /* 1 W1=S W2=SC D=TW (vertical 2x blended) */
                         if (src && dst + xit <= cpu->mem_size && src + reg_c + xit <= cpu->mem_size) {
                             for (uint32_t x = 0; x < xit; ++x) {
@@ -517,6 +521,18 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
                         }
                         dst = (uint32_t)((int32_t)dst + (int32_t)(xit * 2u) + adj_d);
                         if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
+                    } else if (kind == 6 || kind == 7) { /* prolog: 1px blend, loop: 4px blend via 64KB table */
+                        uint32_t n = 1u + xit * 4u;
+                        if (src && tbl && dst + n <= cpu->mem_size && src + n <= cpu->mem_size && tbl + 65536u <= cpu->mem_size) {
+                            for (uint32_t x = 0; x < n; ++x) {
+                                uint8_t s = cpu->mem[src + x];
+                                uint8_t d = cpu->mem[dst + x];
+                                uint32_t idx = (kind == 6) ? (((uint32_t)d << 8) | s) : (((uint32_t)s << 8) | d);
+                                cpu->mem[dst + x] = cpu->mem[tbl + idx];
+                            }
+                        }
+                        dst = (uint32_t)((int32_t)dst + (int32_t)n + adj_d);
+                        if (src) src = (uint32_t)((int32_t)src + (int32_t)n + adj_s);
                     } else { /* Default: remap/transparent blit */
                         if (dst + xit > cpu->mem_size) break;
                         if (src && src + xit <= cpu->mem_size) {
@@ -612,6 +628,16 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
     if (addr == 0x01012ad0u) {
         uint32_t fl = mem_r32(cpu, cpu->esp + 12u);
         if (fl & 1u) mem_w32(cpu, cpu->esp + 12u, fl & ~1u);
+    }
+    /* Because we stripped the async CD flag on SFileOpenArchive,
+     * SFileOpenFileEx(NULL, name, dwSearchScope=1, &h) would skip D:\Install.exe!
+     * Map dwSearchScope=1 -> 0 so campaign maps inside Install.exe are found. */
+    if (addr == 0x01013250u) {
+        uint32_t hmpq = mem_r32(cpu, cpu->esp + 4u);
+        uint32_t scope = mem_r32(cpu, cpu->esp + 12u);
+        if (hmpq == 0u && scope == 1u) {
+            mem_w32(cpu, cpu->esp + 12u, 0u);
+        }
     }
 
     /* Retail CD mode (not Spawn): allow StarCraft to open D:\Install.exe */

@@ -47,9 +47,6 @@ int hal_pop_win32_key(uint32_t *out_vk, int *out_down, int remove) {
 }
 
 uint32_t hal_get_time_ms(void) {
-    if (g_auto_demo) {
-        return 1000u + (uint32_t)g_frame_count * 50u;
-    }
     return SDL_GetTicks();
 }
 
@@ -352,18 +349,6 @@ void hal_poll_input(HalInput *out) {
     if (mb & SDL_BUTTON(1)) out->mouse_btn[0] = 0x80u;
     if (mb & SDL_BUTTON(3)) out->mouse_btn[1] = 0x80u;
     if (mb & SDL_BUTTON(2)) out->mouse_btn[2] = 0x80u;
-    if (g_auto_demo) {
-        if ((g_frame_count >= 15 && g_frame_count <= 20) ||
-            (g_frame_count >= 75 && g_frame_count <= 80) ||
-            (g_frame_count >= 135 && g_frame_count <= 140) ||
-            (g_frame_count >= 195 && g_frame_count <= 200) ||
-            (g_frame_count >= 255 && g_frame_count <= 260) ||
-            (g_frame_count >= 315 && g_frame_count <= 320) ||
-            (g_frame_count >= 375 && g_frame_count <= 380)) {
-            out->keys[0x1C] = 0x80u; /* DIK_RETURN */
-            out->keys[0x39] = 0x80u; /* DIK_SPACE */
-        }
-    }
     out->quit_requested = g_quit;
 }
 

@@ -59,6 +59,8 @@ int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int
         if (*p == '\\' || *p == '/') p++;
         if (strncasecmp(p, "StarCraft\\", 10) == 0 || strncasecmp(p, "StarCraft/", 10) == 0) {
             p += 10;
+        } else if (strcasecmp(p, "StarCraft") == 0) {
+            p += 9;
         }
     }
     while (*p == '.' && (p[1] == '\\' || p[1] == '/')) p += 2;
@@ -751,6 +753,11 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     if (strcmp(name, "LoadLibraryA") == 0) {
         uint32_t p = arg32(cpu, 0);
         const char *dname = p ? (const char *)(cpu->mem + p) : "";
+        if (strstr(dname, "battle.snp") || strstr(dname, "BATTLE.SNP")) {
+            fprintf(stderr, "[win32] LoadLibraryA(\"%s\") -> skipped (no Battle.net)\n", dname);
+            stdcall_ret(cpu, 1, 0);
+            return;
+        }
         uint32_t loaded_base = recomp_find_module_base(dname);
         if (loaded_base != 0) {
             fprintf(stderr, "[win32] LoadLibraryA(\"%s\") -> loaded PE 0x%08x\n", dname, loaded_base);
@@ -1120,6 +1127,14 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
 
     /* ---- Audiere / A3D dynamic imports ---- */
     if (strcmp(name, "Sleep") == 0) {
+        uint32_t ms = arg32(cpu, 0);
+        if (ms > 0) {
+            if (ms > 50u) ms = 50u;
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = (long)ms * 1000000L;
+            nanosleep(&ts, NULL);
+        }
         stdcall_ret(cpu, 1, 0);
         return;
     }
