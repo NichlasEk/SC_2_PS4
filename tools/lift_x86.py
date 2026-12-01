@@ -120,6 +120,7 @@ def load_pe(exe_path: Path, override_base=None):
             code_ranges.append((base + va, base + va + len(data)))
 
     # Apply base relocations if relocated
+    reloc_targets = []
     if base != orig_base and reloc_rva and reloc_sz:
         delta = (base - orig_base) & 0xFFFFFFFF
         pos = reloc_rva
@@ -138,10 +139,13 @@ def load_pe(exe_path: Path, override_base=None):
                     p = page_rva + roff
                     if p + 4 <= len(image):
                         old_v = struct.unpack_from("<I", image, p)[0]
-                        struct.pack_into("<I", image, p, (old_v + delta) & 0xFFFFFFFF)
+                        new_v = (old_v + delta) & 0xFFFFFFFF
+                        struct.pack_into("<I", image, p, new_v)
+                        if in_ranges(new_v, code_ranges):
+                            reloc_targets.append(new_v)
                         reloc_cnt += 1
             pos += blk_sz
-        print(f"[lift] Relocated {exe_path.name}: 0x{orig_base:08x} -> 0x{base:08x} ({reloc_cnt} fixups)")
+        print(f"[lift] Relocated {exe_path.name}: 0x{orig_base:08x} -> 0x{base:08x} ({reloc_cnt} fixups, {len(reloc_targets)} code targets)")
 
     def read_cstr(rva):
         end = image.find(b"\x00", rva)
@@ -180,6 +184,10 @@ def load_pe(exe_path: Path, override_base=None):
                     fva = base + frva
                     if in_ranges(fva, code_ranges):
                         exports.append(fva)
+
+    # Seed relocated code targets for hand-written assembly DLLs (e.g. smackw32.dll _UNSTEXT)
+    if exe_path.name.lower() == "smackw32.dll":
+        exports.extend(reloc_targets)
 
     return {
         "name": exe_path.name,
