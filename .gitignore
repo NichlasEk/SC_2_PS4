@@ -1,0 +1,33 @@
+# Original game data & extracted copyrighted files (NEVER commit)
+data/
+extracted/
+game_files/
+*.iso
+*.ISO
+*.mpq
+*.MPQ
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.smk
+*.SMK
+
+# Build & generated artifacts
+build/
+build_ps4/
+generated/
+*.o
+*.a
+*.so
+*.elf
+*.self
+*.bin
+*.pkg
+*.wasm
+
+# Python / editor
+__pycache__/
+*.pyc
+.vscode/
+.DS_Store
