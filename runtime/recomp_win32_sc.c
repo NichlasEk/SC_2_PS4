@@ -170,6 +170,46 @@ static void *sc_guest_thread_trampoline(void *arg) {
     return NULL;
 }
 
+/* Real Win32 SetTimer / KillTimer pumped on main thread in PeekMessageA/GetMessageA */
+#define MAX_WIN32_TIMERS 32
+typedef struct Win32Timer {
+    int      active;
+    uint32_t hwnd;
+    uint32_t id;
+    uint32_t elapse;
+    uint32_t cb;
+    uint32_t next_ms;
+} Win32Timer;
+static Win32Timer g_w32_timers[MAX_WIN32_TIMERS];
+
+void recomp_pump_win32_timers(RecompCpu *cpu) {
+    static int s_in_pump = 0;
+    if (s_in_pump || cpu->halted) return;
+    s_in_pump = 1;
+    uint32_t now = hal_get_time_ms();
+    for (int i = 0; i < MAX_WIN32_TIMERS && !cpu->halted; ++i) {
+        Win32Timer *t = &g_w32_timers[i];
+        if (!t->active) continue;
+        if ((int32_t)(now - t->next_ms) >= 0) {
+            uint32_t step = t->elapse ? t->elapse : 10u;
+            t->next_ms = now + step;
+            uint32_t cb = t->cb, hwnd = t->hwnd, id = t->id;
+            if (cb && cb < 0x10000000u) {
+                /* stdcall TIMERPROC(hwnd, WM_TIMER=0x0113, idEvent, dwTime) */
+                push32(cpu, now);
+                push32(cpu, id);
+                push32(cpu, 0x0113u);
+                push32(cpu, hwnd);
+                push32(cpu, RECOMP_RETURN_SENTINEL);
+                recomp_call(cpu, cb);
+            } else {
+                recomp_post_win32_msg(hwnd, 0x0113u, id, 0u);
+            }
+        }
+    }
+    s_in_pump = 0;
+}
+
 /* Real winmm timeSetEvent / timeKillEvent backed by pthread */
 #define MAX_MM_TIMERS 16
 typedef struct MmTimerSlot {
@@ -1055,8 +1095,42 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         sc_stdcall_ret(cpu, 3, (uint32_t)ok);
         return 1;
     }
-    if (strcmp(name, "SetTimer") == 0) { sc_stdcall_ret(cpu, 4, sc_arg32(cpu, 1) ? sc_arg32(cpu, 1) : 1u); return 1; }
-    if (strcmp(name, "KillTimer") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "SetTimer") == 0) {
+        uint32_t hwnd = sc_arg32(cpu, 0), id = sc_arg32(cpu, 1), elapse = sc_arg32(cpu, 2), cb = sc_arg32(cpu, 3);
+        uint32_t now = hal_get_time_ms();
+        int slot = -1;
+        for (int i = 0; i < MAX_WIN32_TIMERS; ++i) {
+            if (g_w32_timers[i].active && g_w32_timers[i].hwnd == hwnd && g_w32_timers[i].id == id && id != 0) {
+                slot = i; break;
+            }
+        }
+        if (slot < 0) {
+            for (int i = 0; i < MAX_WIN32_TIMERS; ++i) {
+                if (!g_w32_timers[i].active) { slot = i; break; }
+            }
+        }
+        if (slot >= 0) {
+            if (id == 0) id = (uint32_t)(slot + 1);
+            g_w32_timers[slot].active = 1;
+            g_w32_timers[slot].hwnd = hwnd ? hwnd : recomp_get_hwnd();
+            g_w32_timers[slot].id = id;
+            g_w32_timers[slot].elapse = elapse;
+            g_w32_timers[slot].cb = cb;
+            g_w32_timers[slot].next_ms = now + (elapse ? elapse : 10u);
+        }
+        sc_stdcall_ret(cpu, 4, id ? id : 1u);
+        return 1;
+    }
+    if (strcmp(name, "KillTimer") == 0) {
+        uint32_t hwnd = sc_arg32(cpu, 0), id = sc_arg32(cpu, 1);
+        for (int i = 0; i < MAX_WIN32_TIMERS; ++i) {
+            if (g_w32_timers[i].active && g_w32_timers[i].id == id && (hwnd == 0 || g_w32_timers[i].hwnd == hwnd)) {
+                g_w32_timers[i].active = 0;
+            }
+        }
+        sc_stdcall_ret(cpu, 2, 1);
+        return 1;
+    }
     if (strcmp(name, "PostMessageA") == 0) {
         recomp_post_win32_msg(sc_arg32(cpu, 0), sc_arg32(cpu, 1), sc_arg32(cpu, 2), sc_arg32(cpu, 3));
         sc_stdcall_ret(cpu, 4, 1);

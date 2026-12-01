@@ -1050,6 +1050,7 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         WinMsg wm;
         g_peek_count++;
         hal_poll_input(NULL);
+        { extern void recomp_pump_win32_timers(RecompCpu *cpu); recomp_pump_win32_timers(cpu); }
         if (hal_quit_requested()) { cpu->halted = 1; cpu->exit_code = 0; stdcall_ret(cpu, 5, 0); return; }
         if (pmsg && pop_win32_msg(&wm, (wremove & 1u) != 0)) {
             memset(cpu->mem + pmsg, 0, 28);
@@ -1076,6 +1077,7 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         uint32_t vk = 0; int dn = 0;
         WinMsg wm;
         hal_poll_input(NULL);
+        { extern void recomp_pump_win32_timers(RecompCpu *cpu); recomp_pump_win32_timers(cpu); }
         if (hal_quit_requested()) { cpu->halted = 1; cpu->exit_code = 0; stdcall_ret(cpu, 4, 0); return; }
         if (pmsg) {
             memset(cpu->mem + pmsg, 0, 28);
