@@ -44,6 +44,10 @@ void hal_draw_backbuffer_2d(uint32_t tex_id);
 int  hal_present(void);
 uint32_t hal_get_time_ms(void);
 int  hal_pop_win32_key(uint32_t *out_vk, int *out_down, int remove);
+void hal_get_mouse_pos(int *out_x, int *out_y);
+void hal_set_mouse_pos(int x, int y);
+int  hal_get_vk_down(uint32_t vk);
+int  hal_quit_requested(void);
 
 /* Audio mixer (DirectSound -> SDL2 Audio / PS4 SceAudioOut) */
 uint32_t hal_audio_create_buffer(uint32_t sample_rate, uint32_t channels, uint32_t bits_per_sample);

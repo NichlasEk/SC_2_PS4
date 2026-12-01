@@ -123,6 +123,7 @@ int hal_init(int width, int height, const char *title, int headless, const char 
         fprintf(stderr, "[hal] SDL_CreateWindow failed: %s\n", SDL_GetError());
         return -1;
     }
+    if (!headless) SDL_ShowCursor(SDL_DISABLE);
     g_ctx = SDL_GL_CreateContext(g_win);
     if (!g_ctx) {
         fprintf(stderr, "[hal] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
@@ -159,6 +160,29 @@ void hal_shutdown(void) {
 }
 
 /* Map SDL scancodes to DirectInput DIK_* codes */
+extern void recomp_post_win32_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+static int g_mouse_x = 320;
+static int g_mouse_y = 240;
+static uint32_t g_mouse_mk = 0;
+static uint8_t g_vk_down[256];
+
+void hal_get_mouse_pos(int *out_x, int *out_y) {
+    if (out_x) *out_x = g_mouse_x;
+    if (out_y) *out_y = g_mouse_y;
+}
+void hal_set_mouse_pos(int x, int y) {
+    if (x < 0) x = 0; if (x >= g_width) x = g_width - 1;
+    if (y < 0) y = 0; if (y >= g_height) y = g_height - 1;
+    g_mouse_x = x;
+    g_mouse_y = y;
+}
+int hal_get_vk_down(uint32_t vk) {
+    return (vk < 256u) ? (int)g_vk_down[vk] : 0;
+}
+int hal_quit_requested(void) {
+    return g_quit;
+}
+
 static uint8_t sdl_to_dik(SDL_Scancode sc) {
     switch (sc) {
         case SDL_SCANCODE_ESCAPE: return 0x01;
@@ -261,11 +285,54 @@ void hal_poll_input(HalInput *out) {
             else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) vk = '1' + (sc - SDL_SCANCODE_1);
             else if (sc == SDL_SCANCODE_0) vk = '0';
             else if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) vk = 0x70 + (sc - SDL_SCANCODE_F1);
-            if (vk) push_win32_key(vk, ev.type == SDL_KEYDOWN);
+            if (vk) {
+                g_vk_down[vk & 0xFFu] = (ev.type == SDL_KEYDOWN) ? 1u : 0u;
+                push_win32_key(vk, ev.type == SDL_KEYDOWN);
+                if (ev.type == SDL_KEYDOWN) {
+                    if (vk == 0x08 || vk == 0x0D || vk == 0x1B || vk == 0x20 || (vk >= '0' && vk <= '9')) {
+                        recomp_post_win32_msg(0, 0x0102u, vk, 1u); /* WM_CHAR */
+                    } else if (vk >= 'A' && vk <= 'Z') {
+                        uint32_t ch = (g_vk_down[0x10] ? vk : (vk + 32u));
+                        recomp_post_win32_msg(0, 0x0102u, ch, 1u); /* WM_CHAR */
+                    }
+                }
+            }
         }
         if (ev.type == SDL_MOUSEMOTION) {
             g_mouse_dx_acc += ev.motion.xrel;
             g_mouse_dy_acc += ev.motion.yrel;
+            int mx = (g_win_w > 0) ? (ev.motion.x * g_width / g_win_w) : ev.motion.x;
+            int my = (g_win_h > 0) ? (ev.motion.y * g_height / g_win_h) : ev.motion.y;
+            if (mx < 0) mx = 0; if (mx >= g_width) mx = g_width - 1;
+            if (my < 0) my = 0; if (my >= g_height) my = g_height - 1;
+            g_mouse_x = mx;
+            g_mouse_y = my;
+            uint32_t lp = ((uint32_t)(uint16_t)my << 16) | (uint32_t)(uint16_t)mx;
+            recomp_post_win32_msg(0, 0x0200u, g_mouse_mk, lp); /* WM_MOUSEMOVE */
+        }
+        if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
+            int down = (ev.type == SDL_MOUSEBUTTONDOWN);
+            int mx = (g_win_w > 0) ? (ev.button.x * g_width / g_win_w) : ev.button.x;
+            int my = (g_win_h > 0) ? (ev.button.y * g_height / g_win_h) : ev.button.y;
+            if (mx < 0) mx = 0; if (mx >= g_width) mx = g_width - 1;
+            if (my < 0) my = 0; if (my >= g_height) my = g_height - 1;
+            g_mouse_x = mx;
+            g_mouse_y = my;
+            uint32_t lp = ((uint32_t)(uint16_t)my << 16) | (uint32_t)(uint16_t)mx;
+            if (ev.button.button == SDL_BUTTON_LEFT) {
+                if (down) g_mouse_mk |= 0x0001u; else g_mouse_mk &= ~0x0001u;
+                g_vk_down[0x01] = down ? 1u : 0u;
+                uint32_t msg = down ? ((ev.button.clicks >= 2) ? 0x0203u : 0x0201u) : 0x0202u;
+                recomp_post_win32_msg(0, msg, g_mouse_mk, lp);
+            } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                if (down) g_mouse_mk |= 0x0002u; else g_mouse_mk &= ~0x0002u;
+                g_vk_down[0x02] = down ? 1u : 0u;
+                recomp_post_win32_msg(0, down ? 0x0204u : 0x0205u, g_mouse_mk, lp);
+            } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
+                if (down) g_mouse_mk |= 0x0010u; else g_mouse_mk &= ~0x0010u;
+                g_vk_down[0x04] = down ? 1u : 0u;
+                recomp_post_win32_msg(0, down ? 0x0207u : 0x0208u, g_mouse_mk, lp);
+            }
         }
     }
     if (!out) return;

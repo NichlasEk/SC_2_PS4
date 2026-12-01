@@ -650,18 +650,28 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "ShowCursor") == 0) { sc_stdcall_ret(cpu, 1, sc_arg32(cpu, 0) ? 0u : 0xFFFFFFFFu); return 1; }
     if (strcmp(name, "GetCursorPos") == 0) {
         uint32_t pt = sc_arg32(cpu, 0);
-        if (pt) { mem_w32(cpu, pt, 320); mem_w32(cpu, pt + 4, 240); }
+        int mx = 320, my = 240;
+        hal_get_mouse_pos(&mx, &my);
+        if (pt) { mem_w32(cpu, pt, (uint32_t)mx); mem_w32(cpu, pt + 4, (uint32_t)my); }
         sc_stdcall_ret(cpu, 1, 1);
         return 1;
     }
-    if (strcmp(name, "SetCursorPos") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "SetCursorPos") == 0) {
+        hal_set_mouse_pos((int)sc_arg32(cpu, 0), (int)sc_arg32(cpu, 1));
+        sc_stdcall_ret(cpu, 2, 1);
+        return 1;
+    }
     if (strcmp(name, "ClipCursor") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
     if (strcmp(name, "CreateCursor") == 0) { sc_stdcall_ret(cpu, 7, 0x62000001u); return 1; }
     if (strcmp(name, "DestroyCursor") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
     if (strcmp(name, "LoadCursorA") == 0) { sc_stdcall_ret(cpu, 2, 0x62000002u); return 1; }
     if (strcmp(name, "SetCapture") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
     if (strcmp(name, "ReleaseCapture") == 0) { sc_stdcall_ret(cpu, 0, 1); return 1; }
-    if (strcmp(name, "GetKeyState") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "GetKeyState") == 0) {
+        uint32_t vk = sc_arg32(cpu, 0);
+        sc_stdcall_ret(cpu, 1, hal_get_vk_down(vk) ? 0x8000u : 0u);
+        return 1;
+    }
     if (strcmp(name, "PtInRect") == 0) {
         uint32_t rc = sc_arg32(cpu, 0);
         int32_t px = (int32_t)sc_arg32(cpu, 1), py = (int32_t)sc_arg32(cpu, 2);
