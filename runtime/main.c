@@ -30,6 +30,7 @@ extern void recomp_set_game_root(const char *root);
 #define RECOMP_ARENA_SIZE (512u * 1024u * 1024u) /* 512 MB */
 #endif
 #define RECOMP_STORM_BASE 0x01000000u
+#define RECOMP_SMACK_BASE 0x01100000u
 #define RECOMP_STACK_TOP  0x03800000u
 #define RECOMP_HEAP_BASE  0x04000000u
 
@@ -90,18 +91,20 @@ int main(int argc, char **argv) {
     cpu.fs0 = 0xFFFFFFFFu;
     cpu.fs_teb = 0x00100000u;
 
-    char storm_path[512], local_path[512], exe_path[512];
+    char storm_path[512], smack_path[512], local_path[512], exe_path[512];
     snprintf(storm_path, sizeof(storm_path), "%s/storm.dll", root_dir);
+    snprintf(smack_path, sizeof(smack_path), "%s/smackw32.dll", root_dir);
     snprintf(local_path, sizeof(local_path), "%s/local.dll", root_dir);
     snprintf(exe_path, sizeof(exe_path), "%s/StarCraft.exe", root_dir);
 
-    /* 1. Load storm.dll relocated to 0x01000000 and local.dll at its native 0x02000000 */
-    uint32_t storm_entry = 0;
+    /* 1. Load storm.dll (0x01000000), smackw32.dll (0x01100000), local.dll (0x02000000) */
+    uint32_t storm_entry = 0, smack_entry = 0;
     if (recomp_load_pe_ex(&cpu, storm_path, RECOMP_STORM_BASE, &storm_entry) != 0) {
         free(cpu.mem);
         hal_shutdown();
         return 1;
     }
+    (void)recomp_load_pe_ex(&cpu, smack_path, RECOMP_SMACK_BASE, &smack_entry);
     (void)recomp_load_pe_ex(&cpu, local_path, 0, NULL);
 
     /* 2. Load StarCraft.exe at its native base (0x00400000), binding storm.dll exports directly */
@@ -120,6 +123,16 @@ int main(int argc, char **argv) {
     push32(&cpu, RECOMP_RETURN_SENTINEL);
     recomp_call(&cpu, storm_entry);
     fprintf(stderr, "[recomp] storm.dll DllMain returned eax=0x%08x halted=%d\n", cpu.eax, cpu.halted);
+
+    if (!cpu.halted && smack_entry) {
+        fprintf(stderr, "[recomp] Calling smackw32.dll DllMain @ 0x%08x...\n", smack_entry);
+        push32(&cpu, 1u);
+        push32(&cpu, 1u);
+        push32(&cpu, RECOMP_SMACK_BASE);
+        push32(&cpu, RECOMP_RETURN_SENTINEL);
+        recomp_call(&cpu, smack_entry);
+        fprintf(stderr, "[recomp] smackw32.dll DllMain returned eax=0x%08x halted=%d\n", cpu.eax, cpu.halted);
+    }
 
     if (!cpu.halted) {
         push32(&cpu, RECOMP_RETURN_SENTINEL);

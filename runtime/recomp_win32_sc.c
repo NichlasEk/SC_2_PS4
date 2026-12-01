@@ -261,6 +261,9 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     /* ======================================================================
      * KERNEL32.dll additions
      * ====================================================================== */
+    if (strcmp(name, "GetProfileIntA") == 0) { sc_stdcall_ret(cpu, 3, sc_arg32(cpu, 2)); return 1; }
+    if (strcmp(name, "SetErrorMode") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "DisableThreadLibraryCalls") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
     if (strcmp(name, "IsProcessorFeaturePresent") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
     if (strcmp(name, "InitializeCriticalSection") == 0 ||
         strcmp(name, "EnterCriticalSection") == 0 ||
@@ -840,6 +843,21 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "ExtTextOutA") == 0) { sc_stdcall_ret(cpu, 8, 1); return 1; }
     if (strcmp(name, "MoveToEx") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
     if (strcmp(name, "Rectangle") == 0) { sc_stdcall_ret(cpu, 5, 1); return 1; }
+    if (strcmp(name, "SetDIBColorTable") == 0) { sc_stdcall_ret(cpu, 4, sc_arg32(cpu, 2)); return 1; }
+    if (strcmp(name, "GetSystemPaletteUse") == 0) { sc_stdcall_ret(cpu, 1, 1); return 1; }
+    if (strcmp(name, "SetSystemPaletteUse") == 0) { sc_stdcall_ret(cpu, 2, 1); return 1; }
+    if (strcmp(name, "AnimatePalette") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
+    if (strcmp(name, "CreateDIBSection") == 0) {
+        uint32_t pbmi = sc_arg32(cpu, 1), ppbits = sc_arg32(cpu, 3);
+        int32_t w = pbmi ? (int32_t)mem_r32(cpu, pbmi + 4) : 640;
+        int32_t h = pbmi ? (int32_t)mem_r32(cpu, pbmi + 8) : 480;
+        if (w < 0) w = -w; if (h < 0) h = -h;
+        if (w == 0) w = 640; if (h == 0) h = 480;
+        uint32_t bits = recomp_heap_alloc(cpu, (uint32_t)(w * h * 4), 1);
+        if (ppbits) mem_w32(cpu, ppbits, bits);
+        sc_stdcall_ret(cpu, 6, 0x67000003u);
+        return 1;
+    }
     if (strcmp(name, "CreatePalette") == 0) { sc_stdcall_ret(cpu, 1, 0x66000001u); return 1; }
     if (strcmp(name, "SelectPalette") == 0) { sc_stdcall_ret(cpu, 3, 0x66000001u); return 1; }
     if (strcmp(name, "RealizePalette") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
@@ -857,36 +875,25 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
     if (strcmp(name, "GdiFlush") == 0) { sc_stdcall_ret(cpu, 0, 1); return 1; }
 
     /* ======================================================================
-     * smackw32.dll (clean 1-frame stub -> skips cinematics cleanly to menu)
+     * WINMM.dll / GDI32 / USER32 additions for lifted smackw32.dll
      * ====================================================================== */
-    if (strcasecmp(dll, "smackw32.dll") == 0) {
-        int nargs = 0;
-        const char *at = strrchr(name, '@');
-        if (at && at[1] >= '0' && at[1] <= '9') nargs = atoi(at + 1) / 4;
-        uint32_t ret = 0u;
-        if (strcmp(name, "_SmackSoundUseDirectSound@4") == 0) {
-            ret = 1u;
-        } else if (strcmp(name, "_SmackOpen@12") == 0) {
-            uint32_t smk = recomp_heap_alloc(cpu, 512, 1);
-            if (smk) {
-                mem_w32(cpu, smk + 4u, 640u);  /* Width */
-                mem_w32(cpu, smk + 8u, 480u);  /* Height */
-                mem_w32(cpu, smk + 12u, 1u);   /* Frames = 1 */
-                mem_w32(cpu, smk + 16u, 16u);  /* MSPerFrame */
-            }
-            ret = smk;
-        } else if (strcmp(name, "_SmackBufferOpen@24") == 0) {
-            ret = recomp_heap_alloc(cpu, 128, 1);
-        } else if (strcmp(name, "_SmackNextFrame@4") == 0) {
-            uint32_t smk = sc_arg32(cpu, 0);
-            if (smk && smk + 40u < cpu->mem_size) {
-                mem_w32(cpu, smk + 32u, mem_r32(cpu, smk + 32u) + 1u); /* FrameNum++ */
-            }
-            ret = 0u;
-        }
-        sc_stdcall_ret(cpu, nargs, ret);
-        return 1;
-    }
+    if (strcmp(name, "waveOutOpen") == 0) { sc_stdcall_ret(cpu, 6, 1); return 1; }
+    if (strcmp(name, "waveOutClose") == 0 || strcmp(name, "waveOutReset") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "waveOutPrepareHeader") == 0 || strcmp(name, "waveOutUnprepareHeader") == 0 ||
+        strcmp(name, "waveOutWrite") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "waveOutSetVolume") == 0 || strcmp(name, "waveOutGetID") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "timeSetEvent") == 0) { sc_stdcall_ret(cpu, 5, 1); return 1; }
+    if (strcmp(name, "timeKillEvent") == 0) { sc_stdcall_ret(cpu, 1, 0); return 1; }
+    if (strcmp(name, "StretchBlt") == 0) { sc_stdcall_ret(cpu, 11, 1); return 1; }
+    if (strcmp(name, "StretchDIBits") == 0) { sc_stdcall_ret(cpu, 13, 1); return 1; }
+    if (strcmp(name, "BitBlt") == 0) { sc_stdcall_ret(cpu, 9, 1); return 1; }
+    if (strcmp(name, "PatBlt") == 0) { sc_stdcall_ret(cpu, 6, 1); return 1; }
+    if (strcmp(name, "CreateCompatibleBitmap") == 0) { sc_stdcall_ret(cpu, 3, 0x67000002u); return 1; }
+    if (strcmp(name, "SetStretchBltMode") == 0) { sc_stdcall_ret(cpu, 2, 3); return 1; }
+    if (strcmp(name, "GetPixel") == 0) { sc_stdcall_ret(cpu, 3, 0); return 1; }
+    if (strcmp(name, "SetPixel") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "IsChild") == 0) { sc_stdcall_ret(cpu, 2, 0); return 1; }
+    if (strcmp(name, "SystemParametersInfoA") == 0) { sc_stdcall_ret(cpu, 4, 1); return 1; }
 
     /* ======================================================================
      * VERSION.dll / SHELL32.dll / comdlg32.dll

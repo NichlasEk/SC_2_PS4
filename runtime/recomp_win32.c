@@ -767,11 +767,25 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     if (strcmp(name, "FreeLibrary") == 0) { stdcall_ret(cpu, 1, 1); return; }
     if (strcmp(name, "GetProcAddress") == 0) {
         uint32_t hmod = arg32(cpu, 0), pname = arg32(cpu, 1);
+        char ord_buf[32];
+        const char *fn = NULL;
+        if (pname > 0xFFFFu) {
+            fn = (const char *)(cpu->mem + pname);
+        } else {
+            snprintf(ord_buf, sizeof(ord_buf), "ord#%u", pname & 0xFFFFu);
+            fn = ord_buf;
+        }
+        /* First check if hmod is a loaded lifted PE module (e.g. storm.dll, smackw32.dll) */
+        uint32_t lifted = recomp_find_export_by_base(hmod, fn);
+        if (lifted != 0) {
+            fprintf(stderr, "[win32] GetProcAddress(0x%08x, \"%s\") -> lifted 0x%08x\n", hmod, fn, lifted);
+            stdcall_ret(cpu, 2, lifted);
+            return;
+        }
         const char *dname = "DYNAMIC";
         if (hmod >= DLL_HANDLE_BASE && hmod < DLL_HANDLE_BASE + g_dll_count) {
             dname = g_dll_names[hmod - DLL_HANDLE_BASE];
         }
-        const char *fn = (pname > 0xFFFFu) ? (const char *)(cpu->mem + pname) : "ORD";
         fprintf(stderr, "[win32] GetProcAddress(%s, \"%s\")\n", dname, fn);
         int didx = recomp_register_dynamic_import(dname, fn);
         stdcall_ret(cpu, 2, (didx >= 0) ? (RECOMP_IAT_TRAMPOLINE_BASE + (uint32_t)didx * 4u) : 0u);

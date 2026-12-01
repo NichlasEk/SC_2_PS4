@@ -794,6 +794,8 @@ def lift_instruction(ins, func_addrs, local_labels, switch_targets, iat, unimpl_
         return "cpu->fp_sw &= ~0x80FFu;"
     if mnem == "rdtsc":
         return "{ uint64_t _t = cpu->call_count * 100ull; cpu->eax = (uint32_t)_t; cpu->edx = (uint32_t)(_t >> 32); }"
+    if mnem == "cpuid":
+        return "{ cpu->eax = 0u; cpu->ebx = 0u; cpu->ecx = 0u; cpu->edx = 0u; }"
 
     # Fallback
     unimpl_counts[mnem] += 1
@@ -1007,7 +1009,7 @@ def discover_and_lift(pe_specs, out_dir: Path, num_chunks: int = 16):
         if addr in covered_bytes:
             return False
         prev_b = image[off - 1]
-        if (addr & 0xF) == 0 and prev_b in (0x90, 0xCC, 0xC3):
+        if (addr & 0xF) == 0 and prev_b in (0x90, 0xCC, 0xC3, 0xC9, 0xDB, 0xD2, 0xC0):
             return True
         b0, b1, b2 = image[off], image[off + 1], image[off + 2]
         if b0 == 0x55 and b1 == 0x8B and b2 == 0xEC: return True

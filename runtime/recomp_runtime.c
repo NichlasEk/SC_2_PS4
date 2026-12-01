@@ -46,6 +46,16 @@ static uint32_t rd_u32(const uint8_t *p) {
     return v;
 }
 
+uint32_t recomp_find_export_by_base(uint32_t base, const char *name_or_ord) {
+    if (!base || !name_or_ord || !g_recomp_mem) return 0;
+    for (uint32_t i = 0; i < g_module_count; ++i) {
+        if (g_modules[i].base == base) {
+            return recomp_find_module_export(g_modules[i].name, name_or_ord);
+        }
+    }
+    return 0;
+}
+
 uint32_t recomp_find_module_base(const char *dll) {
     if (!dll) return 0;
     const char *base_name = strrchr(dll, '\\');
