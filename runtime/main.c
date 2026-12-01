@@ -4,9 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef __PS4__
 #include <fcntl.h>
-#include <unistd.h>
 static int g_ps4_debug_log = 0;
 void ps4_trace(const char *msg) {
     if (!g_ps4_debug_log) return;
@@ -156,7 +156,6 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[recomp] Stopped: halted=%d exit_code=%u calls=%llu eax=0x%08x esp=0x%08x\n",
             cpu.halted, cpu.exit_code, (unsigned long long)cpu.call_count, cpu.eax, cpu.esp);
 
-    free(cpu.mem);
     hal_shutdown();
 #ifdef __PS4__
     for (;;) {
@@ -164,5 +163,5 @@ int main(int argc, char **argv) {
         sceKernelUsleep(100000u);
     }
 #endif
-    return (int)cpu.exit_code;
+    _exit((int)cpu.exit_code);
 }

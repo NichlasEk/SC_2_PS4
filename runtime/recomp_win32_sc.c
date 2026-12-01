@@ -78,6 +78,7 @@ static void sc_set_event(uint32_t h, int state) {
     }
     pthread_mutex_unlock(&ev->mtx);
 }
+void recomp_signal_event(uint32_t h) { sc_set_event(h, 1); }
 
 uint32_t recomp_wait_for_single_object(uint32_t h, uint32_t ms) {
     if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return 0u;
@@ -616,7 +617,58 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         sc_stdcall_ret(cpu, 1, 1);
         return 1;
     }
-    if (strcmp(name, "WaitForMultipleObjects") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "WaitForMultipleObjects") == 0) {
+        uint32_t cnt = sc_arg32(cpu, 0), phandles = sc_arg32(cpu, 1), wait_all = sc_arg32(cpu, 2), ms = sc_arg32(cpu, 3);
+        uint32_t ret = 0u;
+        if (cnt == 1u && phandles) {
+            ret = recomp_wait_for_single_object(mem_r32(cpu, phandles), ms);
+        } else if (cnt > 1u && cnt <= 64u && phandles) {
+            uint32_t start_t = hal_get_time_ms();
+            ret = 0x102u; /* WAIT_TIMEOUT */
+            for (;;) {
+                int all_sig = 1;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    uint32_t h = mem_r32(cpu, phandles + i * 4u);
+                    if (h >= EVENT_HANDLE_BASE && h < EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) {
+                        Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
+                        pthread_mutex_lock(&ev->mtx);
+                        int sig = ev->used ? ev->signaled : 1;
+                        if (sig && !wait_all) {
+                            if (!ev->manual_reset) ev->signaled = 0;
+                            pthread_mutex_unlock(&ev->mtx);
+                            ret = i;
+                            goto wfmo_done;
+                        }
+                        if (!sig) all_sig = 0;
+                        pthread_mutex_unlock(&ev->mtx);
+                    } else if (!wait_all) {
+                        ret = i;
+                        goto wfmo_done;
+                    }
+                }
+                if (wait_all && all_sig) {
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        uint32_t h = mem_r32(cpu, phandles + i * 4u);
+                        if (h >= EVENT_HANDLE_BASE && h < EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) {
+                            Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
+                            pthread_mutex_lock(&ev->mtx);
+                            if (ev->used && !ev->manual_reset) ev->signaled = 0;
+                            pthread_mutex_unlock(&ev->mtx);
+                        }
+                    }
+                    ret = 0u;
+                    break;
+                }
+                if (ms == 0u) break;
+                if (ms != 0xFFFFFFFFu && (hal_get_time_ms() - start_t) >= ms) break;
+                struct timespec ts = {0, 1000000L}; /* 1 ms */
+                nanosleep(&ts, NULL);
+            }
+        }
+    wfmo_done:
+        sc_stdcall_ret(cpu, 4, ret);
+        return 1;
+    }
     if (strcmp(name, "CreateThread") == 0) {
         uint32_t start = sc_arg32(cpu, 2), param = sc_arg32(cpu, 3), tid_ptr = sc_arg32(cpu, 5);
         static uint32_t s_next_tid = 1002u;

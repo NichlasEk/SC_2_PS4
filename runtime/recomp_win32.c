@@ -628,11 +628,16 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         return;
     }
     if (strcmp(name, "ReadFile") == 0) {
-        uint32_t h = arg32(cpu, 0), buf = arg32(cpu, 1), nbytes = arg32(cpu, 2), pout = arg32(cpu, 3);
+        uint32_t h = arg32(cpu, 0), buf = arg32(cpu, 1), nbytes = arg32(cpu, 2), pout = arg32(cpu, 3), povl = arg32(cpu, 4);
         OpenFile *of = get_open_file(h);
         if (!of) { stdcall_ret(cpu, 5, 0); return; }
         size_t got = 0;
+        pthread_mutex_lock(&g_files_mtx);
         if (of->mem) {
+            if (povl) {
+                uint32_t off = mem_r32(cpu, povl + 8u);
+                of->pos = (off < of->size) ? off : of->size;
+            }
             size_t avail = (of->pos < of->size) ? (of->size - of->pos) : 0;
             got = (nbytes < avail) ? nbytes : avail;
             if (got > 0) {
@@ -640,9 +645,23 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
                 of->pos += got;
             }
         } else {
+            if (povl) {
+                uint32_t off = mem_r32(cpu, povl + 8u);
+                fseek(of->fp, (long)off, SEEK_SET);
+            }
             got = fread(cpu->mem + buf, 1, nbytes, of->fp);
         }
+        pthread_mutex_unlock(&g_files_mtx);
         if (pout) mem_w32(cpu, pout, (uint32_t)got);
+        if (povl) {
+            mem_w32(cpu, povl + 0u, 0u);          /* Internal = STATUS_SUCCESS */
+            mem_w32(cpu, povl + 4u, (uint32_t)got); /* InternalHigh = bytes transferred */
+            uint32_t hev = mem_r32(cpu, povl + 16u);
+            if (hev) {
+                extern void recomp_signal_event(uint32_t h);
+                recomp_signal_event(hev);
+            }
+        }
         stdcall_ret(cpu, 5, 1);
         return;
     }
