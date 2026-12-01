@@ -261,6 +261,9 @@ typedef struct WinMsg {
 static WinMsg g_msg_q[WIN_MSG_Q_SIZE];
 static uint32_t g_msg_head = 0, g_msg_tail = 0;
 
+uint32_t recomp_get_wndproc(void) { return g_wndproc_va; }
+uint32_t recomp_get_hwnd(void) { return g_hwnd; }
+
 void recomp_post_win32_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     uint32_t next = (g_msg_tail + 1u) % WIN_MSG_Q_SIZE;
     if (next == g_msg_head) return;

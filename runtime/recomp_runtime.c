@@ -393,6 +393,32 @@ void recomp_unimplemented(RecompCpu *cpu, uint32_t pc, const char *detail) {
     cpu->exit_code = 1;
 }
 
+/* Track SCodeCompile loop types -> handle for 100% accurate native SCodeExecute */
+typedef struct SCodeEntry {
+    uint32_t handle;
+    int      kind; /* 0=default/remap, 1=copy4, 2=fill4, 3=interp_h2, 4=interp_v2, 5=double_h2 */
+} SCodeEntry;
+#define MAX_SCODE_ENTRIES 64
+static SCodeEntry g_scode_entries[MAX_SCODE_ENTRIES];
+static uint32_t   g_scode_count = 0;
+
+static int scode_classify(const char *loop) {
+    if (!loop) return 0;
+    if (strcmp(loop, "4 D=S") == 0) return 1;
+    if (strcmp(loop, "4 D=A") == 0) return 2;
+    if (strstr(loop, "W1=W2") && strstr(loop, "2 D=W")) return 3;
+    if (strstr(loop, "W2=SC") && strstr(loop, "D=TW")) return 4;
+    if (strstr(loop, "W2=W1") && strstr(loop, "2 D=W")) return 5;
+    return 0;
+}
+
+static int scode_find_kind(uint32_t handle) {
+    for (uint32_t i = 0; i < g_scode_count; ++i) {
+        if (g_scode_entries[i].handle == handle) return g_scode_entries[i].kind;
+    }
+    return 0;
+}
+
 static int g_trace_calls = -1;
 static uint32_t g_call_ring[16];
 static uint32_t g_call_ring_pos = 0;
@@ -407,10 +433,29 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
                 (unsigned long long)cpu->call_count, addr, cpu->esp,
                 cpu->esp < cpu->mem_size - 4u ? mem_r32(cpu, cpu->esp) : 0u);
     }
+    /* Intercept SCodeCompile(prolog, loop, epilog, max_iter, flags, out_handle) to record exact mode */
+    if (addr == 0x01005880u) {
+        uint32_t loop_va = mem_r32(cpu, cpu->esp + 8u);
+        uint32_t out_ptr = mem_r32(cpu, cpu->esp + 24u);
+        const char *lstr = (loop_va && loop_va < cpu->mem_size) ? (const char *)(cpu->mem + loop_va) : "";
+        int kind = scode_classify(lstr);
+        uint32_t fake_h = 0x010F0000u + (g_scode_count + 1u) * 16u;
+        if (g_scode_count < MAX_SCODE_ENTRIES) {
+            g_scode_entries[g_scode_count].handle = fake_h;
+            g_scode_entries[g_scode_count].kind = kind;
+            g_scode_count++;
+        }
+        if (out_ptr && out_ptr + 4u <= cpu->mem_size) mem_w32(cpu, out_ptr, fake_h);
+        cpu->eax = 1u;
+        cpu->esp += 28u; /* stdcall: 6 args + retaddr */
+        return;
+    }
+
     /* Native fast-path for storm.dll SCodeExecute(handle, SCODEEXECUTEDATA *data) */
     if (addr == 0x01006090u) {
         uint32_t handle = mem_r32(cpu, cpu->esp + 4u);
         uint32_t data   = mem_r32(cpu, cpu->esp + 8u);
+        int kind = scode_find_kind(handle);
         if (data && data + 48u <= cpu->mem_size) {
             uint32_t xit   = mem_r32(cpu, data + 0x08u);
             uint32_t yit   = mem_r32(cpu, data + 0x0Cu);
@@ -419,34 +464,81 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
             uint32_t dst   = mem_r32(cpu, data + 0x18u);
             uint32_t src   = mem_r32(cpu, data + 0x1Cu);
             uint32_t tbl   = mem_r32(cpu, data + 0x20u);
-            static int s_sc_log = 0;
-            if (s_sc_log < 8) {
-                fprintf(stderr, "[scode] SCodeExecute(h=0x%08x, %ux%u, dst=0x%08x(+%d), src=0x%08x(+%d), tbl=0x%08x)\n",
-                        handle, xit, yit, dst, adj_d, src, adj_s, tbl);
-                s_sc_log++;
-            }
+            uint32_t reg_a = mem_r32(cpu, data + 0x24u);
+            uint32_t reg_c = mem_r32(cpu, data + 0x2Cu);
             if (xit > 0 && yit > 0 && dst && dst < cpu->mem_size) {
                 for (uint32_t y = 0; y < yit; ++y) {
-                    if (dst + xit > cpu->mem_size) break;
-                    if (src && src + xit <= cpu->mem_size) {
-                        if (tbl && tbl + 256u <= cpu->mem_size) {
+                    if (kind == 1) { /* 4 D=S */
+                        uint32_t n = xit * 4u;
+                        if (src && dst + n <= cpu->mem_size && src + n <= cpu->mem_size)
+                            memcpy(cpu->mem + dst, cpu->mem + src, n);
+                        dst = (uint32_t)((int32_t)dst + (int32_t)n + adj_d);
+                        if (src) src = (uint32_t)((int32_t)src + (int32_t)n + adj_s);
+                    } else if (kind == 2) { /* 4 D=A */
+                        uint32_t n = xit * 4u;
+                        if (dst + n <= cpu->mem_size) {
+                            for (uint32_t x = 0; x < xit; ++x) mem_w32(cpu, dst + x * 4u, reg_a);
+                        }
+                        dst = (uint32_t)((int32_t)dst + (int32_t)n + adj_d);
+                    } else if (kind == 3) { /* 1 W1=W2 W2=S W1=TW 2 D=W (horizontal 2x blended) */
+                        uint8_t prev = (src && src < cpu->mem_size) ? cpu->mem[src] : 0u;
+                        if (src && dst + xit * 2u <= cpu->mem_size && src + xit <= cpu->mem_size) {
                             for (uint32_t x = 0; x < xit; ++x) {
-                                uint8_t px = cpu->mem[src + x];
-                                if (px) cpu->mem[dst + x] = cpu->mem[tbl + px];
-                            }
-                        } else {
-                            for (uint32_t x = 0; x < xit; ++x) {
-                                uint8_t px = cpu->mem[src + x];
-                                if (px) cpu->mem[dst + x] = px;
+                                uint8_t cur = cpu->mem[src + x];
+                                uint8_t mid = (tbl && tbl + 65536u <= cpu->mem_size)
+                                              ? cpu->mem[tbl + (((uint32_t)cur << 8) | prev)]
+                                              : prev;
+                                cpu->mem[dst + x * 2u + 0u] = mid;
+                                cpu->mem[dst + x * 2u + 1u] = cur;
+                                prev = cur;
                             }
                         }
-                    } else if (tbl && tbl + 256u <= cpu->mem_size) {
-                        for (uint32_t x = 0; x < xit; ++x) {
-                            cpu->mem[dst + x] = cpu->mem[tbl + cpu->mem[dst + x]];
+                        dst = (uint32_t)((int32_t)dst + (int32_t)(xit * 2u) + adj_d);
+                        if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
+                    } else if (kind == 4) { /* 1 W1=S W2=SC D=TW (vertical 2x blended) */
+                        if (src && dst + xit <= cpu->mem_size && src + reg_c + xit <= cpu->mem_size) {
+                            for (uint32_t x = 0; x < xit; ++x) {
+                                uint8_t p1 = cpu->mem[src + x];
+                                uint8_t p2 = cpu->mem[src + reg_c + x];
+                                cpu->mem[dst + x] = (tbl && tbl + 65536u <= cpu->mem_size)
+                                                    ? cpu->mem[tbl + (((uint32_t)p2 << 8) | p1)]
+                                                    : p1;
+                            }
                         }
+                        dst = (uint32_t)((int32_t)dst + (int32_t)xit + adj_d);
+                        if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
+                    } else if (kind == 5) { /* 1 W1=S W2=W1 2 D=W (horizontal 2x doubled) */
+                        if (src && dst + xit * 2u <= cpu->mem_size && src + xit <= cpu->mem_size) {
+                            for (uint32_t x = 0; x < xit; ++x) {
+                                uint8_t p = cpu->mem[src + x];
+                                cpu->mem[dst + x * 2u + 0u] = p;
+                                cpu->mem[dst + x * 2u + 1u] = p;
+                            }
+                        }
+                        dst = (uint32_t)((int32_t)dst + (int32_t)(xit * 2u) + adj_d);
+                        if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
+                    } else { /* Default: remap/transparent blit */
+                        if (dst + xit > cpu->mem_size) break;
+                        if (src && src + xit <= cpu->mem_size) {
+                            if (tbl && tbl + 256u <= cpu->mem_size) {
+                                for (uint32_t x = 0; x < xit; ++x) {
+                                    uint8_t px = cpu->mem[src + x];
+                                    if (px) cpu->mem[dst + x] = cpu->mem[tbl + px];
+                                }
+                            } else {
+                                for (uint32_t x = 0; x < xit; ++x) {
+                                    uint8_t px = cpu->mem[src + x];
+                                    if (px) cpu->mem[dst + x] = px;
+                                }
+                            }
+                        } else if (tbl && tbl + 256u <= cpu->mem_size) {
+                            for (uint32_t x = 0; x < xit; ++x) {
+                                cpu->mem[dst + x] = cpu->mem[tbl + cpu->mem[dst + x]];
+                            }
+                        }
+                        dst = (uint32_t)((int32_t)dst + (int32_t)xit + adj_d);
+                        if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
                     }
-                    dst = (uint32_t)((int32_t)dst + (int32_t)xit + adj_d);
-                    if (src) src = (uint32_t)((int32_t)src + (int32_t)xit + adj_s);
                 }
             }
         }

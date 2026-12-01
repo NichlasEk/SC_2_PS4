@@ -12,6 +12,8 @@
 extern int recomp_resolve_game_path(const char *win_path, char *out, size_t out_sz, int for_write);
 extern FILE *recomp_get_file_by_handle(uint32_t h);
 extern void recomp_post_win32_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+extern uint32_t recomp_get_wndproc(void);
+extern uint32_t recomp_get_hwnd(void);
 
 static inline uint32_t sc_arg32(const RecompCpu *cpu, int idx) {
     return mem_r32(cpu, cpu->esp + 4u + (uint32_t)idx * 4u);
@@ -713,7 +715,19 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         sc_stdcall_ret(cpu, 4, 1);
         return 1;
     }
-    if (strcmp(name, "SendMessageA") == 0) { sc_stdcall_ret(cpu, 4, 0); return 1; }
+    if (strcmp(name, "SendMessageA") == 0) {
+        uint32_t hwnd = sc_arg32(cpu, 0), msg = sc_arg32(cpu, 1), wp = sc_arg32(cpu, 2), lp = sc_arg32(cpu, 3);
+        uint32_t ret = 0;
+        uint32_t wndproc = recomp_get_wndproc();
+        if (wndproc && (hwnd == recomp_get_hwnd() || hwnd == 0)) {
+            push32(cpu, lp); push32(cpu, wp); push32(cpu, msg); push32(cpu, hwnd ? hwnd : recomp_get_hwnd());
+            push32(cpu, RECOMP_RETURN_SENTINEL);
+            recomp_call(cpu, wndproc);
+            ret = cpu->eax;
+        }
+        sc_stdcall_ret(cpu, 4, ret);
+        return 1;
+    }
     if (strcmp(name, "CallWindowProcA") == 0) {
         uint32_t proc = sc_arg32(cpu, 0), hwnd = sc_arg32(cpu, 1), msg = sc_arg32(cpu, 2), wp = sc_arg32(cpu, 3), lp = sc_arg32(cpu, 4);
         uint32_t ret = 0;
