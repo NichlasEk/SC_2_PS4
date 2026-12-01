@@ -15,6 +15,7 @@ game_files/
 
 # Build & generated artifacts
 build/
+build-ps4/
 build_ps4/
 generated/
 *.o
