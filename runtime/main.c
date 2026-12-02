@@ -90,12 +90,12 @@ int main(int argc, char **argv) {
     off_t dm_off = 0;
     void *dm_base = NULL;
     size_t want = 512u * 1024u * 1024u;
-    if (sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), want, 0x200000u, 3, &dm_off) == 0 &&
+    if (sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), want, 0x200000u, ORBIS_KERNEL_WB_ONION, &dm_off) == 0 &&
         sceKernelMapDirectMemory(&dm_base, want, 0x3, 0, dm_off, 0x200000u) == 0 && dm_base) {
         memset(dm_base, 0, want);
         cpu.mem = (uint8_t *)dm_base;
         cpu.mem_size = (uint32_t)want;
-        ps4_trace("[2] arena OK: 512 MB via DirectMemory");
+        ps4_trace("[2] arena OK: 512 MB via DirectMemory (WB_ONION cached)");
     } else {
         cpu.mem_size = 256u * 1024u * 1024u;
         cpu.mem = (uint8_t *)calloc(1, cpu.mem_size);
