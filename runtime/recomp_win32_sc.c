@@ -866,7 +866,16 @@ extern void recomp_files_unlock(void);
         uint32_t vname = sc_arg32(cpu, 1), vlen = sc_arg32(cpu, 2);
         uint32_t mcl = sc_arg32(cpu, 4), fsf = sc_arg32(cpu, 5);
         uint32_t fsname = sc_arg32(cpu, 6), fslen = sc_arg32(cpu, 7);
-        if (vname && vlen > 10) snprintf((char *)(cpu->mem + vname), vlen, is_cd ? "STARCRAFT" : "LOCAL");
+        if (vname && vlen > 10) {
+            const char *cd_label = "STARCRAFT";
+            if (is_cd) {
+                char bw_probe[1024];
+                recomp_resolve_game_path("broodat.mpq", bw_probe, sizeof(bw_probe), 0);
+                struct stat bst;
+                if (stat(bw_probe, &bst) == 0) cd_label = "BROODWAR";
+            }
+            snprintf((char *)(cpu->mem + vname), vlen, "%s", is_cd ? cd_label : "LOCAL");
+        }
         if (mcl) mem_w32(cpu, mcl, 255u);
         if (fsf) mem_w32(cpu, fsf, 0u);
         if (fsname && fslen > 5) snprintf((char *)(cpu->mem + fsname), fslen, is_cd ? "CDFS" : "FAT32");

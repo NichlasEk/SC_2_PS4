@@ -490,7 +490,7 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
                 cpu->esp < cpu->mem_size - 4u ? mem_r32(cpu, cpu->esp) : 0u);
     }
     /* Intercept SCodeCompile(prolog, loop, epilog, max_iter, flags, out_handle) to record exact mode */
-    if (addr == 0x01005880u) {
+    if (addr == 0x01005870u) {
         uint32_t loop_va = mem_r32(cpu, cpu->esp + 8u);
         uint32_t out_ptr = mem_r32(cpu, cpu->esp + 24u);
         const char *lstr = (loop_va && loop_va < cpu->mem_size) ? (const char *)(cpu->mem + loop_va) : "";
@@ -674,10 +674,10 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
     }
 
     /* Native fast-path for MSVC __chkstk (storm.dll + StarCraft.exe) */
-    /* Native fast-path for StarCraft.exe MSVC memmove (0x004b7dd0, cdecl):
+    /* Native fast-path for StarCraft.exe MSVC memmove (Brood War v1.04: 0x004c5680, cdecl):
      * avoids lifted disassembly desync in MSVC's backward-overlap jump table,
      * which corrupted StarCraft's unitFinderX/Y arrays (breaking unit selection & pathing!). */
-    if (addr == 0x004b7dd0u) {
+    if (addr == 0x004c5680u) {
         uint32_t dst = mem_r32(cpu, cpu->esp + 4u);
         uint32_t src = mem_r32(cpu, cpu->esp + 8u);
         uint32_t n   = mem_r32(cpu, cpu->esp + 12u);
@@ -689,32 +689,37 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
         return;
     }
 
-    if (addr == 0x01028250u || addr == 0x004b7da0u) {
+    if (addr == 0x01028390u || addr == 0x004c53a0u) {
         cpu->esp = (cpu->esp + 4u) - cpu->eax;
         return;
     }
 
+    /* Brood War v1.04: font.gid / font.clh / font.ccd in our patch_rt.mpq are already plaintext */
+    if (addr == 0x0040c1b0u) {
+        uint32_t ret_va = mem_r32(cpu, cpu->esp);
+        if (ret_va == 0x00461dd0u || ret_va == 0x00461e2eu || ret_va == 0x00462018u) {
+            uint32_t buf_va = cpu->ecx;
+            uint32_t slen = (buf_va && buf_va < cpu->mem_size) ? (uint32_t)strlen((const char *)(cpu->mem + buf_va)) : 0u;
+            cpu->eax = slen;
+            cpu->esp += 8u; /* fastcall + 1 stack arg + retaddr */
+            return;
+        }
+    }
+
     /* SFileOpenArchive(name, prio, flags, phMpq): clear CD-ROM async flag so Install.exe reads synchronously */
-    if (addr == 0x01012ad0u) {
+    if (addr == 0x01012620u) {
         uint32_t fl = mem_r32(cpu, cpu->esp + 12u);
         if (fl & 1u) mem_w32(cpu, cpu->esp + 12u, fl & ~1u);
     }
     /* Because we stripped the async CD flag on SFileOpenArchive,
      * SFileOpenFileEx(NULL, name, dwSearchScope=1, &h) would skip D:\Install.exe!
      * Map dwSearchScope=1 -> 0 so campaign maps inside Install.exe are found. */
-    if (addr == 0x01013250u) {
+    if (addr == 0x01012d50u) {
         uint32_t hmpq = mem_r32(cpu, cpu->esp + 4u);
         uint32_t scope = mem_r32(cpu, cpu->esp + 12u);
         if (hmpq == 0u && scope == 1u) {
             mem_w32(cpu, cpu->esp + 12u, 0u);
         }
-    }
-
-    /* Retail CD mode (not Spawn): allow StarCraft to open D:\Install.exe */
-    if (addr == 0x0045c690u) {
-        cpu->eax = 0u;
-        cpu->esp += 4u;
-        return;
     }
 
     if (addr == 0x004c90c0u) {

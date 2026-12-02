@@ -606,6 +606,11 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 }
                 stdcall_ret(cpu, 2, 0); return;
             }
+            case 17: { /* GetVerticalBlankStatus(this, lpbIsInVB) */
+                uint32_t pb = arg32(cpu, 1);
+                if (pb) mem_w32(cpu, pb, 1u);
+                stdcall_ret(cpu, 2, 0); return;
+            }
             case 19: stdcall_ret(cpu, 1, 0); return;
             case 20: stdcall_ret(cpu, 3, 0); return;
             case 21: { /* IDirectDraw1::SetDisplayMode(this, w, h, bpp) */
