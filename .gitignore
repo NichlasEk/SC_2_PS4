@@ -10,6 +10,8 @@ game_files/
 *.EXE
 *.dll
 *.DLL
+*.snp
+*.SNP
 *.smk
 *.SMK
 
@@ -17,6 +19,7 @@ game_files/
 build/
 build-ps4/
 build_ps4/
+build-eutherport/
 generated/
 *.o
 *.a

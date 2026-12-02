@@ -1,0 +1,636 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EutherPort · StarCraft: Brood War PS4 Installer</title>
+<style>
+  :root { --bg:#040b06; --panel:rgba(7,18,11,.88); --accent:#38ff7a; --gold:#ffd154; --ok:#52ff94; --err:#ff5e6c; --text:#eefff3; --muted:#97c4a6; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; overflow-x:hidden; }
+  .bg-img { position:fixed; inset:0; background:url('/build/bg.jpg') center/cover no-repeat; filter:brightness(.32) saturate(1.25) blur(3px); z-index:-3; }
+  #fx { position:fixed; inset:0; width:100%; height:100%; z-index:-2; pointer-events:none; }
+  .scan { position:fixed; inset:0; background:repeating-linear-gradient(0deg,rgba(56,255,122,.03) 0px,rgba(56,255,122,.03) 1px,transparent 1px,transparent 3px); z-index:-1; pointer-events:none; }
+  .card { width:100%; max-width:920px; background:var(--panel); backdrop-filter:blur(12px); border:1px solid rgba(56,255,122,.42); border-radius:18px; padding:26px; box-shadow:0 28px 80px rgba(0,0,0,.74), 0 0 36px rgba(56,255,122,.15); }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:16px; border-bottom:1px solid rgba(56,255,122,.22); padding-bottom:14px; }
+  .brand { display:flex; flex-direction:column; }
+  .kicker { font-size:11px; letter-spacing:2.4px; text-transform:uppercase; color:var(--accent); font-weight:700; }
+  h1 { margin:2px 0 0; font-size:25px; background:linear-gradient(90deg,var(--gold),#fff,var(--accent)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; letter-spacing:.5px; }
+  .controls { display:flex; align-items:center; gap:8px; }
+  .pill { padding:6px 12px; border-radius:999px; border:1px solid rgba(56,255,122,.45); background:rgba(56,255,122,.08); color:var(--text); font-weight:700; cursor:pointer; font-size:12px; transition:.15s; }
+  .pill:hover { background:rgba(56,255,122,.2); }
+  .pill.active { background:var(--accent); color:#031a0b; border-color:var(--accent); }
+  .layout { display:grid; grid-template-columns:220px 1fr; gap:22px; align-items:start; }
+  @media (max-width:740px) { .layout { grid-template-columns:1fr; } }
+  .art-col { display:flex; flex-direction:column; gap:10px; }
+  .cover { width:100%; aspect-ratio:1/1; border-radius:14px; overflow:hidden; border:2px solid rgba(56,255,122,.58); box-shadow:0 0 28px rgba(56,255,122,.26); background:#04140a; }
+  .cover img { width:100%; height:100%; object-fit:cover; display:block; }
+  .viz-wrap { background:rgba(3,14,7,.88); border:1px solid rgba(56,255,122,.26); border-radius:10px; padding:8px; }
+  .viz-title { font-size:10px; letter-spacing:1.4px; text-transform:uppercase; color:var(--muted); margin-bottom:4px; display:flex; justify-content:space-between; }
+  #viz { width:100%; height:44px; display:block; }
+  .sub { margin:0 0 14px; color:var(--muted); font-size:13.5px; line-height:1.5; }
+  .drop { border:2px dashed rgba(56,255,122,.55); border-radius:12px; padding:26px 18px; text-align:center; cursor:pointer; transition:.2s; background:rgba(56,255,122,.04); }
+  .drop.drag { border-color:var(--gold); background:rgba(255,209,84,.10); }
+  .drop strong { display:block; font-size:16px; margin-bottom:5px; color:var(--accent); }
+  .drop small { color:var(--muted); display:block; }
+  .btn { display:inline-block; margin-top:12px; padding:10px 20px; border-radius:8px; border:0; background:linear-gradient(90deg,var(--accent),#8bffb0); color:#031a0b; font-weight:800; cursor:pointer; font-size:14px; box-shadow:0 6px 20px rgba(56,255,122,.3); }
+  .btn:disabled { opacity:.45; cursor:not-allowed; }
+  .bar-wrap { margin-top:16px; background:#05140a; border-radius:999px; height:14px; overflow:hidden; border:1px solid rgba(56,255,122,.25); }
+  .bar { height:100%; width:0%; background:linear-gradient(90deg,#14b84b,var(--accent),var(--gold)); transition:width .2s; }
+  .phase { margin-top:10px; font-weight:700; font-size:14.5px; color:#fff; }
+  .log { margin-top:10px; background:rgba(3,12,6,.92); border:1px solid rgba(255,255,255,.08); border-radius:10px; padding:10px 12px; font-family:ui-monospace,Consolas,monospace; font-size:11.5px; color:#bce8ca; max-height:190px; overflow:auto; white-space:pre-wrap; }
+  .ok { color:var(--ok); }
+  .err { color:var(--err); }
+</style>
+</head>
+<body>
+<div class="bg-img"></div>
+<canvas id="fx"></canvas>
+<div class="scan"></div>
+<audio id="music" loop preload="none" src="/build/music.ogg"></audio>
+
+<div class="card">
+  <div class="top">
+    <div class="brand">
+      <span class="kicker">Apothic TECH · EutherPort PS4</span>
+      <h1>STARCRAFT: BROOD WAR · Static Recomp Installer</h1>
+    </div>
+    <div class="controls">
+      <button id="musicBtn" class="pill" type="button">♪ Play Music</button>
+      <button id="langEn" class="pill" type="button">EN</button>
+      <button id="langSv" class="pill active" type="button">SV</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div class="art-col">
+      <div class="cover"><img src="/build/art.png" alt="StarCraft: Brood War PS4 Cover Art"></div>
+      <div class="viz-wrap">
+        <div class="viz-title"><span>KOPRULU OVERDRIVE</span><span id="vizState">MOD/OGG</span></div>
+        <canvas id="viz" width="204" height="44"></canvas>
+      </div>
+    </div>
+
+    <div>
+      <p id="subText" class="sub"></p>
+      <div id="drop" class="drop">
+        <strong id="dropTitle"></strong>
+        <small id="dropSub"></small>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:4px;">
+          <button id="pickBtn" class="btn" type="button"></button>
+          <button id="pickZipBtn" class="btn" type="button" style="background:linear-gradient(90deg,var(--gold),#ffe58f);"></button>
+        </div>
+        <input id="dirInput" type="file" webkitdirectory directory multiple hidden>
+        <input id="zipInput" type="file" accept=".zip" hidden>
+      </div>
+      <div class="bar-wrap"><div id="bar" class="bar"></div></div>
+      <div id="phase" class="phase"></div>
+      <div id="log" class="log"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const REQUIRED_PES = {
+    'starcraft.exe': '461633b70d3c0449972c786e22cde0e7666a72c309c64296ca8133b807684d32',
+    'storm.dll':     '16f54854de926da7c3933999a42b276a6c3c4cc49f3dd1462ac767598fc6c0f9',
+    'smackw32.dll':  '5786b7b72667b9ea1cc4bf7762a9e313c2ad1474392907a0f3b52e4e888029bf',
+    'standard.snp':  '00cc0c991d318679a6e8149c8821f055eed30845f14c69a2156a6db77953bde0',
+};
+const WORKER_URL = '/build/worker.js?v=1';
+
+const I18N = {
+    en: {
+        sub: 'Zero copyrighted code or assets are shipped in this installer. Select your legal <strong>StarCraft: Brood War (v1.04 PC)</strong> game folder — your browser lifts all 4 x86 binaries, compiles &amp; links the PS4 executable locally, then transfers game data &amp; eboot.bin to your PS4.',
+        dropTitle: 'Select your Brood War folder or drop a .zip here',
+        dropSub: 'Supports unpacked PC folder OR a .zip containing StarCraft.exe, storm.dll, smackw32.dll, standard.snp, broodat.mpq, stardat.mpq',
+        pick: 'Choose Folder',
+        pickZip: 'Choose .ZIP Archive',
+        readingZip: (n) => `Reading ZIP archive: ${n}...`,
+        waiting: 'Waiting for StarCraft: Brood War folder or .zip...',
+        readyLog: 'Ready. Open this page in Firefox or Chrome on the same network as your PS4.',
+        playMusic: '♪ Play Music',
+        pauseMusic: '❚❚ Pause Music',
+        missingPe: (f) => `Required file not found in selected folder: ${f}`,
+        badPe: (f, h) => `Unsupported ${f} SHA-256: ${h}`,
+        peOk: (n) => `All 4 Brood War v1.04 binaries verified! Found ${n} game files in folder.`,
+        translating: 'Lifting 4 x86-32 binaries -> C99 in browser (WASI Python)...',
+        translated: (n) => `Lifting complete (${n} generated C99 files, 6,059 functions).`,
+        cached: (a, b) => `Reusing ${a}/${b} cached objects from IndexedDB.`,
+        fetchingClang: 'Loading WASM Clang compiler...',
+        compilingLog: (n, w) => `Compiling ${n} objects across ${w} parallel Web Workers...`,
+        compilingPhase: (a, b) => `Compiling Brood War code (${a}/${b})...`,
+        compiledOk: 'All 17 objects compiled and SHA-256 verified!',
+        linking: 'Linking PS4 eboot.bin (WASM LLD + create-fself)...',
+        ebootOk: (mb) => `eboot.bin created and verified (${mb} MB).`,
+        uploadingData: (i, n, f) => `Transferring game data to PS4 (${i}/${n}): ${f}`,
+        dataDone: (sent, skip) => `Game data ready in /data/starcraft (${sent} uploaded, ${skip} already on PS4).`,
+        uploadingEboot: 'Uploading eboot.bin & assembling EutherPort-BroodWar.pkg on PS4...',
+        donePhase: 'DONE! Open GoldHEN Package Installer on PS4 -> EutherPort-BroodWar.pkg',
+        doneLog: 'StarCraft: Brood War PS4 package built & verified at /data/pkg/EutherPort-BroodWar.pkg!',
+        aborted: 'Build aborted — see log below.',
+        errPrefix: 'ERROR: ',
+    },
+    sv: {
+        sub: 'Installern innehåller 0 byte upphovsrättsskyddad spelkod eller speldata. Välj din lagliga <strong>StarCraft: Brood War (v1.04 PC)</strong>-mapp — webbläsaren översätter alla 4 x86-binärer, kompilerar och länkar PS4-körfilen lokalt och skickar sedan speldata &amp; eboot.bin till din PS4.',
+        dropTitle: 'Välj din Brood War-mapp eller släpp en .zip här',
+        dropSub: 'Stöder uppackad PC-mapp ELLER ett .zip-arkiv med StarCraft.exe, storm.dll, smackw32.dll, standard.snp, broodat.mpq, stardat.mpq',
+        pick: 'Välj mapp',
+        pickZip: 'Välj .ZIP-fil',
+        readingZip: (n) => `Läser ZIP-arkiv: ${n}...`,
+        waiting: 'Väntar på StarCraft: Brood War-mapp eller .zip...',
+        readyLog: 'Redo. Öppna sidan i Firefox eller Chrome på samma nätverk som din PS4.',
+        playMusic: '♪ Spela musik',
+        pauseMusic: '❚❚ Pausa musik',
+        missingPe: (f) => `Hittade inte obligatorisk fil i mappen: ${f}`,
+        badPe: (f, h) => `Fel SHA-256 för ${f}: ${h}`,
+        peOk: (n) => `Alla 4 Brood War v1.04-binärer verifierade! Hittade ${n} spelfiler i mappen.`,
+        translating: 'Översätter 4 x86-32-binärer -> C99 i webbläsaren (WASI Python)...',
+        translated: (n) => `Översättning klar (${n} genererade C99-filer, 6 059 funktioner).`,
+        cached: (a, b) => `Återanvänder ${a}/${b} cachelagrade objekt från IndexedDB.`,
+        fetchingClang: 'Laddar WASM Clang-kompilator...',
+        compilingLog: (n, w) => `Kompilerar ${n} objekt i ${w} parallella Web Workers...`,
+        compilingPhase: (a, b) => `Kompilerar Brood War-kod (${a}/${b})...`,
+        compiledOk: 'Alla 17 objekt kompilerade och SHA-256-verifierade!',
+        linking: 'Länkar PS4 eboot.bin (WASM LLD + create-fself)...',
+        ebootOk: (mb) => `eboot.bin skapad och verifierad (${mb} MB).`,
+        uploadingData: (i, n, f) => `Skickar speldata till PS4 (${i}/${n}): ${f}`,
+        dataDone: (sent, skip) => `Speldata klart i /data/starcraft (${sent} skickade, ${skip} redan på PS4).`,
+        uploadingEboot: 'Skickar eboot.bin & bygger EutherPort-BroodWar.pkg på PS4...',
+        donePhase: 'KLART! Öppna GoldHEN Package Installer på PS4 -> EutherPort-BroodWar.pkg',
+        doneLog: 'StarCraft: Brood War PS4-paketet är byggt och verifierat i /data/pkg/EutherPort-BroodWar.pkg!',
+        aborted: 'Bygget avbröts — se loggen nedan.',
+        errPrefix: 'FEL: ',
+    }
+};
+
+let lang = localStorage.getItem('eutherport_lang') || 'sv';
+const t = () => I18N[lang] || I18N.en;
+let building = false;
+
+const music = document.getElementById('music');
+const musicBtn = document.getElementById('musicBtn');
+const dropEl = document.getElementById('drop');
+const dirInput = document.getElementById('dirInput');
+const zipInput = document.getElementById('zipInput');
+const pickBtn = document.getElementById('pickBtn');
+const pickZipBtn = document.getElementById('pickZipBtn');
+const barEl = document.getElementById('bar');
+const phaseEl = document.getElementById('phase');
+const logEl = document.getElementById('log');
+
+let audioCtx = null, analyser = null, freqData = null;
+music.volume = 0.45;
+function updateMusicLabel() {
+    musicBtn.textContent = music.paused ? t().playMusic : t().pauseMusic;
+    musicBtn.classList.toggle('active', !music.paused);
+}
+musicBtn.onclick = async () => {
+    if (!music.paused) { music.pause(); updateMusicLabel(); return; }
+    try {
+        if (!audioCtx) {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            const src = audioCtx.createMediaElementSource(music);
+            analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 64;
+            src.connect(analyser);
+            analyser.connect(audioCtx.destination);
+            freqData = new Uint8Array(analyser.frequencyBinCount);
+        }
+        if (audioCtx.state === 'suspended') await audioCtx.resume();
+        await music.play();
+    } catch (e) {}
+    updateMusicLabel();
+};
+music.addEventListener('play', updateMusicLabel);
+music.addEventListener('pause', updateMusicLabel);
+
+(function startVisuals() {
+    const fx = document.getElementById('fx');
+    const fctx = fx.getContext('2d');
+    const viz = document.getElementById('viz');
+    const vctx = viz.getContext('2d');
+    const pts = Array.from({length: 52}, () => ({
+        x: Math.random(), y: Math.random(), vy: 0.0004 + Math.random() * 0.0014, sz: 1 + Math.random() * 2.2
+    }));
+    function resize() { fx.width = window.innerWidth; fx.height = window.innerHeight; }
+    window.addEventListener('resize', resize);
+    resize();
+    let tick = 0;
+    function frame() {
+        tick++;
+        fctx.clearRect(0, 0, fx.width, fx.height);
+        fctx.strokeStyle = 'rgba(56,255,122,0.06)';
+        fctx.lineWidth = 1;
+        const step = 48;
+        const off = (tick * 0.4) % step;
+        for (let x = 0; x < fx.width; x += step) {
+            fctx.beginPath(); fctx.moveTo(x, 0); fctx.lineTo(x, fx.height); fctx.stroke();
+        }
+        for (let y = off; y < fx.height; y += step) {
+            fctx.beginPath(); fctx.moveTo(0, y); fctx.lineTo(fx.width, y); fctx.stroke();
+        }
+        for (const p of pts) {
+            p.y += p.vy;
+            if (p.y > 1) { p.y = 0; p.x = Math.random(); }
+            fctx.fillStyle = p.sz > 2 ? 'rgba(255,209,84,0.45)' : 'rgba(56,255,122,0.45)';
+            fctx.fillRect(p.x * fx.width, p.y * fx.height, p.sz, p.sz * 3);
+        }
+        vctx.clearRect(0, 0, viz.width, viz.height);
+        const bars = 24;
+        const bw = viz.width / bars;
+        if (analyser && !music.paused) analyser.getByteFrequencyData(freqData);
+        for (let i = 0; i < bars; i++) {
+            const v = (analyser && !music.paused)
+                ? (freqData[i] / 255)
+                : (0.12 + 0.12 * Math.sin(tick * 0.06 + i * 0.45));
+            const h = Math.max(3, v * viz.height);
+            const g = vctx.createLinearGradient(0, viz.height - h, 0, viz.height);
+            g.addColorStop(0, '#ffd154');
+            g.addColorStop(0.5, '#38ff7a');
+            g.addColorStop(1, '#094520');
+            vctx.fillStyle = g;
+            vctx.fillRect(i * bw + 1, viz.height - h, bw - 2, h);
+        }
+        requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+})();
+
+function applyLang() {
+    document.documentElement.lang = lang;
+    document.getElementById('langEn').classList.toggle('active', lang === 'en');
+    document.getElementById('langSv').classList.toggle('active', lang === 'sv');
+    document.getElementById('subText').innerHTML = t().sub;
+    document.getElementById('dropTitle').textContent = t().dropTitle;
+    document.getElementById('dropSub').textContent = t().dropSub;
+    pickBtn.textContent = t().pick;
+    pickZipBtn.textContent = t().pickZip;
+    updateMusicLabel();
+    if (!building) {
+        phaseEl.textContent = t().waiting;
+        if (!logEl.dataset.started) logEl.textContent = t().readyLog;
+    }
+}
+document.getElementById('langEn').onclick = () => { lang = 'en'; localStorage.setItem('eutherport_lang', lang); applyLang(); };
+document.getElementById('langSv').onclick = () => { lang = 'sv'; localStorage.setItem('eutherport_lang', lang); applyLang(); };
+applyLang();
+
+function log(msg, cls) {
+    logEl.dataset.started = '1';
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = '[' + new Date().toLocaleTimeString() + '] ' + msg;
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+}
+function setProgress(pct, text) {
+    barEl.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    if (text) phaseEl.textContent = text;
+}
+
+const SHA_K = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+]);
+function sha256Hex(bytes) {
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const len = u8.length;
+    const total = ((len + 9 + 63) & ~63);
+    const buf = new Uint8Array(total);
+    buf.set(u8);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(total - 8, Math.floor(len / 0x20000000), false);
+    dv.setUint32(total - 4, (len << 3) >>> 0, false);
+    let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < total; off += 64) {
+        for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+        for (let i = 16; i < 64; i++) {
+            const s0 = ((w[i-15]>>>7)|(w[i-15]<<25)) ^ ((w[i-15]>>>18)|(w[i-15]<<14)) ^ (w[i-15]>>>3);
+            const s1 = ((w[i-2]>>>17)|(w[i-2]<<15)) ^ ((w[i-2]>>>19)|(w[i-2]<<13)) ^ (w[i-2]>>>10);
+            w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+        }
+        let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+        for (let i = 0; i < 64; i++) {
+            const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+            const ch = (e & f) ^ (~e & g);
+            const t1 = (h + S1 + ch + SHA_K[i] + w[i]) >>> 0;
+            const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const t2 = (S0 + maj) >>> 0;
+            h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+        }
+        h0=(h0+a)>>>0; h1=(h1+b)>>>0; h2=(h2+c)>>>0; h3=(h3+d)>>>0;
+        h4=(h4+e)>>>0; h5=(h5+f)>>>0; h6=(h6+g)>>>0; h7=(h7+h)>>>0;
+    }
+    return [h0,h1,h2,h3,h4,h5,h6,h7].map(x => x.toString(16).padStart(8,'0')).join('');
+}
+
+function openCache() {
+    return new Promise((resolve) => {
+        try {
+            const req = indexedDB.open('eutherport_scbw_v1', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('objs');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+        } catch { resolve(null); }
+    });
+}
+async function cacheGet(db, key) {
+    if (!db) return null;
+    return new Promise((resolve) => {
+        const tx = db.transaction('objs', 'readonly');
+        const req = tx.objectStore('objs').get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+    });
+}
+async function cachePut(db, key, val) {
+    if (!db) return;
+    return new Promise((resolve) => {
+        const tx = db.transaction('objs', 'readwrite');
+        tx.objectStore('objs').put(val, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+    });
+}
+
+async function fetchGunzip(url) {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status + ' for ' + url);
+    const ds = new DecompressionStream('gzip');
+    return new Uint8Array(await new Response(resp.body.pipeThrough(ds)).arrayBuffer());
+}
+function untar(bytes) {
+    const files = {};
+    let off = 0;
+    const dec = new TextDecoder();
+    while (off + 512 <= bytes.length) {
+        const hdr = bytes.subarray(off, off + 512);
+        if (hdr.every(b => b === 0)) break;
+        const name = dec.decode(hdr.subarray(0, 100)).replace(/\0.*$/, '');
+        const size = parseInt(dec.decode(hdr.subarray(124, 136)).replace(/\0.*$/, '').trim() || '0', 8);
+        const type = hdr[156];
+        off += 512;
+        if (type === 0 || type === 48) files[name] = bytes.slice(off, off + size);
+        off += Math.ceil(size / 512) * 512;
+    }
+    return files;
+}
+
+function runWorkerTask(worker, payload, transfer) {
+    return new Promise((resolve, reject) => {
+        const id = Math.random().toString(36).slice(2);
+        const onMsg = (ev) => {
+            if (ev.data.id !== id) return;
+            worker.removeEventListener('message', onMsg);
+            if (ev.data.ok) resolve(ev.data);
+            else reject(new Error(ev.data.error || 'Worker failed'));
+        };
+        worker.addEventListener('message', onMsg);
+        worker.postMessage({ ...payload, id }, transfer || []);
+    });
+}
+
+async function parseZipFile(zipFile) {
+    const tailLen = Math.min(zipFile.size, 65557);
+    const tail = new Uint8Array(await zipFile.slice(zipFile.size - tailLen).arrayBuffer());
+    const dv = new DataView(tail.buffer);
+    let eocd = -1;
+    for (let i = tail.length - 22; i >= 0; i--) {
+        if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('Invalid ZIP file (missing EOCD)');
+    const cdSize = dv.getUint32(eocd + 12, true);
+    const cdOff = dv.getUint32(eocd + 16, true);
+    const cdBuf = new Uint8Array(await zipFile.slice(cdOff, cdOff + cdSize).arrayBuffer());
+    const cdDv = new DataView(cdBuf.buffer);
+    const dec = new TextDecoder('utf-8');
+    const rawEntries = [];
+    let p = 0;
+    while (p + 46 <= cdBuf.length && cdDv.getUint32(p, true) === 0x02014b50) {
+        const method = cdDv.getUint16(p + 10, true);
+        const compSize = cdDv.getUint32(p + 20, true);
+        const uncompSize = cdDv.getUint32(p + 24, true);
+        const nameLen = cdDv.getUint16(p + 28, true);
+        const extraLen = cdDv.getUint16(p + 30, true);
+        const commentLen = cdDv.getUint16(p + 32, true);
+        const localOff = cdDv.getUint32(p + 42, true);
+        const name = dec.decode(cdBuf.subarray(p + 46, p + 46 + nameLen)).replace(/\\/g, '/').replace(/^\/+/, '');
+        p += 46 + nameLen + extraLen + commentLen;
+        if (!name || name.endsWith('/')) continue;
+        rawEntries.push({
+            name, method, compSize, uncompSize, localOff,
+            readBlob: async () => {
+                const lhdr = new DataView(await zipFile.slice(localOff, localOff + 30).arrayBuffer());
+                const ln = lhdr.getUint16(26, true);
+                const le = lhdr.getUint16(28, true);
+                const dataStart = localOff + 30 + ln + le;
+                const slice = zipFile.slice(dataStart, dataStart + compSize);
+                if (method === 0) return slice;
+                if (method === 8) {
+                    const ds = new DecompressionStream('deflate-raw');
+                    return new Blob([await new Response(slice.stream().pipeThrough(ds)).arrayBuffer()]);
+                }
+                throw new Error('Unsupported ZIP compression method ' + method + ' for ' + name);
+            }
+        });
+    }
+    const exeItem = rawEntries.find(e => e.name.toLowerCase() === 'starcraft.exe' || e.name.toLowerCase().endsWith('/starcraft.exe'));
+    let prefix = '';
+    if (exeItem) {
+        const idx = exeItem.name.toLowerCase().lastIndexOf('starcraft.exe');
+        prefix = exeItem.name.slice(0, idx);
+    }
+    const entries = [];
+    for (const e of rawEntries) {
+        if (prefix && !e.name.startsWith(prefix)) continue;
+        const rel = e.name.slice(prefix.length);
+        if (!rel || rel.startsWith('.')) continue;
+        entries.push({ rel, readBlob: e.readBlob });
+    }
+    return entries;
+}
+
+async function runBuild(source, isZip) {
+    if (building) return;
+    building = true;
+    pickBtn.disabled = true;
+    pickZipBtn.disabled = true;
+    try {
+        let entries = [];
+        if (isZip) {
+            log(t().readingZip(source.name));
+            setProgress(2, t().readingZip(source.name));
+            entries = await parseZipFile(source);
+        } else {
+            for (const f of source) {
+                const rawRel = (f.webkitRelativePath || f.name).replace(/\\/g, '/');
+                const slash = rawRel.indexOf('/');
+                const rel = slash >= 0 ? rawRel.slice(slash + 1) : rawRel;
+                if (!rel || rel.startsWith('.')) continue;
+                entries.push({ rel, readBlob: async () => f });
+            }
+        }
+
+        const peBytes = {};
+        for (const [peName, expectedSha] of Object.entries(REQUIRED_PES)) {
+            const ent = entries.find(e => e.rel.toLowerCase() === peName);
+            if (!ent) throw new Error(t().missingPe(peName));
+            const bytes = new Uint8Array(await (await ent.readBlob()).arrayBuffer());
+            const sha = sha256Hex(bytes);
+            if (sha !== expectedSha) throw new Error(t().badPe(peName, sha));
+            peBytes[peName] = bytes;
+        }
+        log(t().peOk(entries.length), 'ok');
+
+        const baseUrl = location.origin;
+        const [objsTsv, exeTsv] = await Promise.all([
+            fetch('/build/objects.tsv').then(r => r.text()),
+            fetch('/build/executable.tsv').then(r => r.text()),
+        ]);
+        const expectedObjs = {};
+        for (const line of objsTsv.trim().split('\n')) {
+            const [name, sz, sha] = line.trim().split(/\s+/);
+            expectedObjs[name] = { size: Number(sz), sha };
+        }
+        const [expEbootSize, expEbootSha] = exeTsv.trim().split(/\s+/);
+
+        const db = await openCache();
+        const compiled = {};
+        const missing = [];
+        for (const name of Object.keys(expectedObjs)) {
+            const cached = await cacheGet(db, name + ':' + expectedObjs[name].sha);
+            if (cached && cached.length === expectedObjs[name].size) compiled[name] = cached;
+            else missing.push(name);
+        }
+        if (Object.keys(compiled).length > 0) {
+            log(t().cached(Object.keys(compiled).length, Object.keys(expectedObjs).length), 'ok');
+        }
+
+        if (missing.length > 0) {
+            setProgress(5, t().translating);
+            log(t().translating);
+            const tWorker = new Worker(WORKER_URL);
+            const tRes = await runWorkerTask(tWorker, {
+                type: 'translate', baseUrl,
+                exeBytes: peBytes['starcraft.exe'],
+                stormBytes: peBytes['storm.dll'],
+                smackBytes: peBytes['smackw32.dll'],
+                snpBytes: peBytes['standard.snp'],
+            });
+            tWorker.terminate();
+            const genFiles = tRes.out;
+            log(t().translated(Object.keys(genFiles).length), 'ok');
+
+            setProgress(15, t().fetchingClang);
+            const [memfsBytes, clangBytes, headersTar] = await Promise.all([
+                fetchGunzip(baseUrl + '/build/memfs.gz'),
+                fetchGunzip(baseUrl + '/build/clang.gz'),
+                fetchGunzip(baseUrl + '/build/headers.tar.gz'),
+            ]);
+            const [memfsMod, clangMod] = await Promise.all([
+                WebAssembly.compile(memfsBytes),
+                WebAssembly.compile(clangBytes),
+            ]);
+            const headers = untar(headersTar);
+
+            const numWorkers = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 2, missing.length));
+            log(t().compilingLog(missing.length, numWorkers));
+            const workers = Array.from({length: numWorkers}, () => new Worker(WORKER_URL));
+            let doneCount = Object.keys(compiled).length;
+            const totalCount = Object.keys(expectedObjs).length;
+            let idx = 0;
+
+            await Promise.all(workers.map(async (w) => {
+                while (idx < missing.length) {
+                    const objName = missing[idx++];
+                    const unit = objName.replace(/\.o$/, '.c');
+                    const extraFiles = {
+                        'gen/funcs.h': genFiles['funcs.h'],
+                        ['gen/' + unit]: genFiles[unit],
+                    };
+                    const res = await runWorkerTask(w, {
+                        type: 'compile', baseUrl, unit, objName,
+                        memfsMod, clangMod, headers, extraFiles,
+                    });
+                    if (res.sha !== expectedObjs[objName].sha) {
+                        throw new Error(`Hash mismatch for ${objName}: got ${res.sha}, expected ${expectedObjs[objName].sha}`);
+                    }
+                    compiled[objName] = res.bytes;
+                    await cachePut(db, objName + ':' + res.sha, res.bytes);
+                    doneCount++;
+                    setProgress(15 + (doneCount / totalCount) * 45, t().compilingPhase(doneCount, totalCount));
+                }
+            }));
+            workers.forEach(w => w.terminate());
+            log(t().compiledOk, 'ok');
+        }
+
+        setProgress(62, t().linking);
+        log(t().linking);
+        const lWorker = new Worker(WORKER_URL);
+        const lRes = await runWorkerTask(lWorker, { type: 'link', baseUrl, objects: compiled });
+        lWorker.terminate();
+        if (lRes.sha !== expEbootSha || lRes.eboot.length !== Number(expEbootSize)) {
+            throw new Error(`eboot.bin mismatch: got ${lRes.eboot.length}/${lRes.sha}`);
+        }
+        log(t().ebootOk((lRes.eboot.length / (1024 * 1024)).toFixed(1)), 'ok');
+
+        let uploaded = 0, skipped = 0;
+        for (let i = 0; i < entries.length; i++) {
+            const { rel, readBlob } = entries[i];
+            if (rel.toLowerCase().startsWith('characters/') || rel.toLowerCase().startsWith('save/')) continue;
+            setProgress(68 + (i / entries.length) * 24, t().uploadingData(i + 1, entries.length, rel));
+            const blob = await readBlob();
+            const r = await fetch('/upload/file?path=' + encodeURIComponent(rel), {
+                method: 'POST', body: blob,
+            });
+            if (!r.ok) throw new Error('Upload failed for ' + rel + ' (' + r.status + ')');
+            const j = await r.json();
+            if (j.skipped) skipped++; else uploaded++;
+        }
+        log(t().dataDone(uploaded, skipped), 'ok');
+
+        setProgress(94, t().uploadingEboot);
+        log(t().uploadingEboot);
+        const er = await fetch('/upload/eboot.bin', { method: 'POST', body: lRes.eboot });
+        if (!er.ok) throw new Error('eboot.bin upload failed: ' + await er.text());
+
+        setProgress(100, t().donePhase);
+        log(t().doneLog, 'ok');
+    } catch (err) {
+        log(t().errPrefix + (err && err.message ? err.message : String(err)), 'err');
+        phaseEl.textContent = t().aborted;
+    } finally {
+        building = false;
+        pickBtn.disabled = false;
+        pickZipBtn.disabled = false;
+    }
+}
+
+pickBtn.onclick = () => dirInput.click();
+pickZipBtn.onclick = () => zipInput.click();
+dirInput.onchange = () => { if (dirInput.files && dirInput.files.length) runBuild(dirInput.files, false); };
+zipInput.onchange = () => { if (zipInput.files && zipInput.files.length) runBuild(zipInput.files[0], true); };
+dropEl.ondragover = (e) => { e.preventDefault(); dropEl.classList.add('drag'); };
+dropEl.ondragleave = () => dropEl.classList.remove('drag');
+dropEl.ondrop = (e) => {
+    e.preventDefault();
+    dropEl.classList.remove('drag');
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
+        runBuild(files[0], true);
+    }
+};
+</script>
+</body>
+</html>
