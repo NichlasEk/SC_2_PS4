@@ -41,6 +41,7 @@ static pthread_mutex_t g_tls_mtx = PTHREAD_MUTEX_INITIALIZER;
 #define EVENT_HANDLE_BASE 0x41000001u
 typedef struct Win32Event {
     int used;
+    int inited;
     int manual_reset;
     int signaled;
     pthread_mutex_t mtx;
@@ -53,11 +54,16 @@ static uint32_t sc_create_event(int manual_reset, int initial_state) {
     pthread_mutex_lock(&g_events_alloc_mtx);
     for (uint32_t i = 0; i < MAX_WIN32_EVENTS; ++i) {
         if (!g_events[i].used) {
+            if (!g_events[i].inited) {
+                pthread_mutex_init(&g_events[i].mtx, NULL);
+                pthread_cond_init(&g_events[i].cond, NULL);
+                g_events[i].inited = 1;
+            }
+            pthread_mutex_lock(&g_events[i].mtx);
             g_events[i].used = 1;
             g_events[i].manual_reset = manual_reset ? 1 : 0;
             g_events[i].signaled = initial_state ? 1 : 0;
-            pthread_mutex_init(&g_events[i].mtx, NULL);
-            pthread_cond_init(&g_events[i].cond, NULL);
+            pthread_mutex_unlock(&g_events[i].mtx);
             pthread_mutex_unlock(&g_events_alloc_mtx);
             return EVENT_HANDLE_BASE + i;
         }
@@ -69,12 +75,14 @@ static uint32_t sc_create_event(int manual_reset, int initial_state) {
 static void sc_set_event(uint32_t h, int state) {
     if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return;
     Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
-    if (!ev->used) return;
+    if (!ev->inited) return;
     pthread_mutex_lock(&ev->mtx);
-    ev->signaled = state ? 1 : 0;
-    if (state) {
-        if (ev->manual_reset) pthread_cond_broadcast(&ev->cond);
-        else pthread_cond_signal(&ev->cond);
+    if (ev->used) {
+        ev->signaled = state ? 1 : 0;
+        if (state) {
+            if (ev->manual_reset) pthread_cond_broadcast(&ev->cond);
+            else pthread_cond_signal(&ev->cond);
+        }
     }
     pthread_mutex_unlock(&ev->mtx);
 }
@@ -83,10 +91,12 @@ void recomp_close_event(uint32_t h) {
     if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return;
     pthread_mutex_lock(&g_events_alloc_mtx);
     Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
-    if (ev->used) {
+    if (ev->inited && ev->used) {
+        pthread_mutex_lock(&ev->mtx);
         ev->used = 0;
-        pthread_cond_destroy(&ev->cond);
-        pthread_mutex_destroy(&ev->mtx);
+        ev->signaled = 1;
+        pthread_cond_broadcast(&ev->cond);
+        pthread_mutex_unlock(&ev->mtx);
     }
     pthread_mutex_unlock(&g_events_alloc_mtx);
 }
@@ -94,36 +104,38 @@ void recomp_close_event(uint32_t h) {
 uint32_t recomp_wait_for_single_object(uint32_t h, uint32_t ms) {
     if (h < EVENT_HANDLE_BASE || h >= EVENT_HANDLE_BASE + MAX_WIN32_EVENTS) return 0u;
     Win32Event *ev = &g_events[h - EVENT_HANDLE_BASE];
-    if (!ev->used) return 0u;
+    if (!ev->inited) return 0u;
     pthread_mutex_lock(&ev->mtx);
+    if (!ev->used) { pthread_mutex_unlock(&ev->mtx); return 0u; }
     uint32_t ret = 0u; /* WAIT_OBJECT_0 */
     if (!ev->signaled) {
         if (ms == 0u) {
             ret = 0x102u; /* WAIT_TIMEOUT */
         } else if (ms == 0xFFFFFFFFu) {
-            while (!ev->signaled) pthread_cond_wait(&ev->cond, &ev->mtx);
+            while (!ev->signaled && ev->used) pthread_cond_wait(&ev->cond, &ev->mtx);
         } else {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += ms / 1000u;
             ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            while (!ev->signaled) {
+            while (!ev->signaled && ev->used) {
                 if (pthread_cond_timedwait(&ev->cond, &ev->mtx, &ts) != 0) break;
             }
-            if (!ev->signaled) ret = 0x102u;
+            if (!ev->signaled && ev->used) ret = 0x102u;
         }
     }
-    if (ret == 0u && !ev->manual_reset) ev->signaled = 0;
+    if (ret == 0u && ev->used && !ev->manual_reset) ev->signaled = 0;
     pthread_mutex_unlock(&ev->mtx);
     return ret;
 }
 
 /* Real recursive CriticalSections backed by pthread_mutex */
-#define MAX_WIN32_CS 256
+#define MAX_WIN32_CS 2048
 static pthread_mutex_t g_cs_pool[MAX_WIN32_CS];
 static uint32_t        g_cs_va[MAX_WIN32_CS];
 static int             g_cs_used[MAX_WIN32_CS];
+static int             g_cs_inited[MAX_WIN32_CS];
 static pthread_mutex_t g_cs_alloc_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static pthread_mutex_t *sc_get_cs(uint32_t cs_va) {
@@ -137,11 +149,14 @@ static pthread_mutex_t *sc_get_cs(uint32_t cs_va) {
     }
     for (int i = 0; i < MAX_WIN32_CS; ++i) {
         if (!g_cs_used[i]) {
-            pthread_mutexattr_t attr;
-            pthread_mutexattr_init(&attr);
-            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-            pthread_mutex_init(&g_cs_pool[i], &attr);
-            pthread_mutexattr_destroy(&attr);
+            if (!g_cs_inited[i]) {
+                pthread_mutexattr_t attr;
+                pthread_mutexattr_init(&attr);
+                pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+                pthread_mutex_init(&g_cs_pool[i], &attr);
+                pthread_mutexattr_destroy(&attr);
+                g_cs_inited[i] = 1;
+            }
             g_cs_va[i] = cs_va;
             g_cs_used[i] = 1;
             pthread_mutex_unlock(&g_cs_alloc_mtx);
@@ -150,6 +165,19 @@ static pthread_mutex_t *sc_get_cs(uint32_t cs_va) {
     }
     pthread_mutex_unlock(&g_cs_alloc_mtx);
     return NULL;
+}
+
+static void sc_free_cs(uint32_t cs_va) {
+    if (!cs_va) return;
+    pthread_mutex_lock(&g_cs_alloc_mtx);
+    for (int i = 0; i < MAX_WIN32_CS; ++i) {
+        if (g_cs_used[i] && g_cs_va[i] == cs_va) {
+            g_cs_used[i] = 0;
+            g_cs_va[i] = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_cs_alloc_mtx);
 }
 
 typedef struct ScThreadArgs {
@@ -522,6 +550,7 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
         return 1;
     }
     if (strcmp(name, "DeleteCriticalSection") == 0) {
+        sc_free_cs(sc_arg32(cpu, 0));
         sc_stdcall_ret(cpu, 1, 0);
         return 1;
     }
