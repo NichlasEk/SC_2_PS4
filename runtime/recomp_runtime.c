@@ -495,6 +495,14 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
         uint32_t out_ptr = mem_r32(cpu, cpu->esp + 24u);
         const char *lstr = (loop_va && loop_va < cpu->mem_size) ? (const char *)(cpu->mem + loop_va) : "";
         int kind = scode_classify(lstr);
+#ifdef __PS4__
+        if (kind == 0) {
+            extern void ps4_trace(const char *msg);
+            char sm[160];
+            snprintf(sm, sizeof(sm), "[SCode] unknown loop=\"%s\"", lstr);
+            ps4_trace(sm);
+        }
+#endif
         uint32_t fake_h = 0x010F0000u + (g_scode_count + 1u) * 16u;
         if (g_scode_count < MAX_SCODE_ENTRIES) {
             g_scode_entries[g_scode_count].handle = fake_h;

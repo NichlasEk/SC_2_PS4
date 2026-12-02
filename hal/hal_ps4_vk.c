@@ -434,6 +434,13 @@ void hal_poll_input(HalInput *out) {
 
     pump_ovl_typed_text();
 
+    /* Ensure pending fade-in frames (e.g. briefing intro text/planet) and
+     * the L3+R3 menu / Virtual Keyboard always redraw at 60Hz even when the
+     * game is idle waiting for user input! */
+    if ((g_fb_dirty || g_ovl_open || g_ovl_kbd_open) && (now - g_last_present_ms) >= 16u) {
+        hal_present();
+    }
+
     if (g_ovl_open || g_ovl_kbd_open) {
         g_prev_buttons = b;
         return;
@@ -615,13 +622,15 @@ static void ovl_draw_rect_1080p(float x0, float y0, float x1, float y1, float r,
 }
 
 int hal_present(void) {
-    if (g_vo_handle < 0 || !g_fb) return 0;
+    static int s_in_present = 0;
+    if (s_in_present || g_vo_handle < 0 || !g_fb) return 0;
 
     /* Throttle to ~60 Hz so dirty-rect Unlock() bursts never stall on VSync */
     uint32_t now = hal_get_time_ms();
     if (g_frame_count > 0 && (now - g_last_present_ms) < 15u) {
         return 0;
     }
+    s_in_present = 1;
     g_last_present_ms = now;
     g_frame_count++;
     if (g_frame_count == 1) {
@@ -682,6 +691,7 @@ int hal_present(void) {
     g_fb_dirty = 0;
 
     hal_poll_input(NULL);
+    s_in_present = 0;
     if (g_max_frames > 0 && g_frame_count >= g_max_frames) return 1;
     return 0;
 }

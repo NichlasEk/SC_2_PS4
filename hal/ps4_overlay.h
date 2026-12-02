@@ -115,6 +115,10 @@ static void ovl_handle_input(uint32_t prev, uint32_t curr,
         if (pressed & btn_right) g_kbd_col = (g_kbd_col + 1) % 10;
         if (pressed & btn_cross) {
             char ch = g_kbd_rows[g_kbd_row][g_kbd_col];
+            /* First letter uppercase, subsequent letters lowercase for clean names */
+            if (g_kbd_preview_len > 0 && ch >= 'A' && ch <= 'Z') {
+                ch = (char)(ch - 'A' + 'a');
+            }
             if (g_kbd_preview_len < 30) {
                 g_kbd_preview[g_kbd_preview_len++] = ch;
                 g_kbd_preview[g_kbd_preview_len] = '\0';

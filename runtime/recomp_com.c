@@ -936,20 +936,13 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 stdcall_ret(cpu, 2, 0); return;
             }
             case 32: { /* Unlock(this, rc) */
+                upload_surface_to_hal(cpu, self);
                 if (self == g_primary_surf) {
-                    static uint32_t s_last_unlock_ms = 0;
-                    uint32_t now = hal_get_time_ms();
-                    if (s_last_unlock_ms == 0 || (now - s_last_unlock_ms) >= 12u) {
-                        s_last_unlock_ms = now;
-                        upload_surface_to_hal(cpu, self);
-                        hal_draw_backbuffer_2d(mem_r32(cpu, self + 68));
-                        if (hal_present()) {
-                            cpu->halted = 1;
-                            cpu->exit_code = 0;
-                        }
+                    hal_draw_backbuffer_2d(mem_r32(cpu, self + 68));
+                    if (hal_present()) {
+                        cpu->halted = 1;
+                        cpu->exit_code = 0;
                     }
-                } else {
-                    upload_surface_to_hal(cpu, self);
                 }
                 stdcall_ret(cpu, 2, 0); return;
             }
@@ -992,16 +985,11 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                         g_dd_palette[start + i][3] = 255;
                     }
                     if (g_primary_surf) {
-                        static uint32_t s_last_pal_ms = 0;
-                        uint32_t now = hal_get_time_ms();
-                        if (s_last_pal_ms == 0 || (now - s_last_pal_ms) >= 14u) {
-                            s_last_pal_ms = now;
-                            upload_surface_to_hal(cpu, g_primary_surf);
-                            hal_draw_backbuffer_2d(mem_r32(cpu, g_primary_surf + 68));
-                            if (hal_present()) {
-                                cpu->halted = 1;
-                                cpu->exit_code = 0;
-                            }
+                        upload_surface_to_hal(cpu, g_primary_surf);
+                        hal_draw_backbuffer_2d(mem_r32(cpu, g_primary_surf + 68));
+                        if (hal_present()) {
+                            cpu->halted = 1;
+                            cpu->exit_code = 0;
                         }
                     }
                 }
