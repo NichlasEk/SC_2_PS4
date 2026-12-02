@@ -428,7 +428,7 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
             stdcall_ret(cpu, 4, lpAddr);
             return;
         }
-        uint32_t p = recomp_heap_alloc(cpu, dwSize, 1);
+        uint32_t p = recomp_virtual_alloc(cpu, dwSize);
         stdcall_ret(cpu, 4, p);
         return;
     }

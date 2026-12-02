@@ -65,6 +65,7 @@ uint32_t recomp_find_module_export(const char *dll, const char *name_or_ord);
 uint32_t recomp_find_export_by_base(uint32_t base, const char *name_or_ord);
 uint32_t recomp_find_module_base(const char *dll);
 uint32_t recomp_heap_alloc(RecompCpu *cpu, uint32_t size, int zero_init);
+uint32_t recomp_virtual_alloc(RecompCpu *cpu, uint32_t size);
 void     recomp_heap_free(RecompCpu *cpu, uint32_t addr);
 uint32_t recomp_heap_size(const RecompCpu *cpu, uint32_t addr);
 void recomp_win32_dispatch(RecompCpu *cpu, uint32_t import_index);

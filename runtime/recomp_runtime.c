@@ -389,6 +389,57 @@ uint32_t recomp_heap_alloc(RecompCpu *cpu, uint32_t size, int zero_init) {
     return addr;
 }
 
+/* Win32 VirtualAlloc(NULL, ...) MUST return 64 KB-aligned regions (dwAllocationGranularity)
+ * rounded up to 64 KB so storm.dll's SMem allocator (which masks ptr & ~0xFFFFu to find its
+ * heap header) never aliases into unrelated HeapAlloc buffers. */
+uint32_t recomp_virtual_alloc(RecompCpu *cpu, uint32_t size) {
+    if (size == 0) size = 65536u;
+    size = (size + 65535u) & ~65535u;
+    int b = heap_bucket_for(size);
+
+    pthread_mutex_lock(&g_heap_mtx);
+    if (cpu->heap_cursor > g_heap_cursor) g_heap_cursor = cpu->heap_cursor;
+
+    /* Reuse only 64 KB-aligned free blocks */
+    uint32_t prev = 0;
+    uint32_t cur = g_free_buckets[b];
+    int steps = 0;
+    while (cur != 0 && steps < 32) {
+        uint32_t bsz = mem_r32(cpu, cur - 16u);
+        uint32_t nxt = mem_r32(cpu, cur - 8u);
+        if ((cur & 0xFFFFu) == 0u && bsz >= size) {
+            if (prev == 0) g_free_buckets[b] = nxt;
+            else mem_w32(cpu, prev - 8u, nxt);
+            mem_w32(cpu, cur - 12u, HEAP_MAGIC_USED);
+            mem_w32(cpu, cur - 8u, 0u);
+            cpu->heap_cursor = g_heap_cursor;
+            pthread_mutex_unlock(&g_heap_mtx);
+            memset(cpu->mem + cur, 0, size);
+            return cur;
+        }
+        prev = cur;
+        cur = nxt;
+        steps++;
+    }
+
+    uint32_t addr = (g_heap_cursor + 16u + 0xFFFFu) & ~0xFFFFu;
+    if ((uint64_t)addr + size >= cpu->mem_size - 4096u) {
+        pthread_mutex_unlock(&g_heap_mtx);
+        fprintf(stderr, "[recomp] Out of arena virtual memory! requested=%u\n", size);
+        return 0;
+    }
+    uint32_t hdr = addr - 16u;
+    g_heap_cursor = addr + size;
+    cpu->heap_cursor = g_heap_cursor;
+    mem_w32(cpu, hdr + 0u, size);
+    mem_w32(cpu, hdr + 4u, HEAP_MAGIC_USED);
+    mem_w32(cpu, hdr + 8u, 0u);
+    mem_w32(cpu, hdr + 12u, 0u);
+    pthread_mutex_unlock(&g_heap_mtx);
+    memset(cpu->mem + addr, 0, size);
+    return addr;
+}
+
 void recomp_heap_free(RecompCpu *cpu, uint32_t addr) {
     pthread_mutex_lock(&g_heap_mtx);
     if (addr < 0x04000010u || addr >= g_heap_cursor) { pthread_mutex_unlock(&g_heap_mtx); return; }
