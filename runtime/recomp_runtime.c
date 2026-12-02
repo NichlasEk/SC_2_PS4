@@ -422,16 +422,35 @@ void recomp_unimplemented(RecompCpu *cpu, uint32_t pc, const char *detail) {
 /* Track SCodeCompile loop types -> handle for 100% accurate native SCodeExecute */
 typedef struct SCodeEntry {
     uint32_t handle;
-    int      kind; /* 0=default/remap, 1=copy4, 2=fill4, 3=interp_h2, 4=interp_v2, 5=double_h2 */
+    int      kind;         /* 0=default/remap, 1=copy, 2=fill, 3=interp_h2, 4=interp_v2, 5=double_h2, 6/7=blend */
+    uint32_t step_bytes;   /* bytes per xit for kind 1/2 (1, 2, or 4) */
+    uint32_t extra_bytes;  /* prolog + epilog extra bytes per row for kind 1/2 */
 } SCodeEntry;
 #define MAX_SCODE_ENTRIES 64
 static SCodeEntry g_scode_entries[MAX_SCODE_ENTRIES];
 static uint32_t   g_scode_count = 0;
 
-static int scode_classify(const char *loop) {
+static uint32_t scode_count_ops_bytes(const char *s) {
+    if (!s || !*s) return 0u;
+    uint32_t total = 0u, cur_sz = 1u;
+    for (const char *p = s; *p; ++p) {
+        if (*p == '1') cur_sz = 1u;
+        else if (*p == '2') cur_sz = 2u;
+        else if (*p == '4') cur_sz = 4u;
+        else if (*p == 'D' && p[1] == '=') total += cur_sz;
+    }
+    return total;
+}
+
+static int scode_classify(const char *loop, uint32_t *out_step) {
+    if (out_step) *out_step = 4u;
     if (!loop) return 0;
-    if (strcmp(loop, "4 D=S") == 0) return 1;
-    if (strcmp(loop, "4 D=A") == 0) return 2;
+    if (strcmp(loop, "4 D=S") == 0) { if (out_step) *out_step = 4u; return 1; }
+    if (strcmp(loop, "2 D=S") == 0) { if (out_step) *out_step = 2u; return 1; }
+    if (strcmp(loop, "1 D=S") == 0) { if (out_step) *out_step = 1u; return 1; }
+    if (strcmp(loop, "4 D=A") == 0) { if (out_step) *out_step = 4u; return 2; }
+    if (strcmp(loop, "2 D=A") == 0) { if (out_step) *out_step = 2u; return 2; }
+    if (strcmp(loop, "1 D=A") == 0) { if (out_step) *out_step = 1u; return 2; }
     if (strstr(loop, "W1=W2") && strstr(loop, "2 D=W")) return 3;
     if (strstr(loop, "W2=SC") && strstr(loop, "D=TW")) return 4;
     if (strstr(loop, "W2=W1") && strstr(loop, "2 D=W")) return 5;
@@ -440,11 +459,11 @@ static int scode_classify(const char *loop) {
     return 0;
 }
 
-static int scode_find_kind(uint32_t handle) {
+static const SCodeEntry *scode_find_entry(uint32_t handle) {
     for (uint32_t i = 0; i < g_scode_count; ++i) {
-        if (g_scode_entries[i].handle == handle) return g_scode_entries[i].kind;
+        if (g_scode_entries[i].handle == handle) return &g_scode_entries[i];
     }
-    return 0;
+    return NULL;
 }
 
 static int g_trace_calls = -1;
@@ -491,15 +510,21 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
     }
     /* Intercept SCodeCompile(prolog, loop, epilog, max_iter, flags, out_handle) to record exact mode */
     if (addr == 0x01005870u) {
-        uint32_t loop_va = mem_r32(cpu, cpu->esp + 8u);
-        uint32_t out_ptr = mem_r32(cpu, cpu->esp + 24u);
-        const char *lstr = (loop_va && loop_va < cpu->mem_size) ? (const char *)(cpu->mem + loop_va) : "";
-        int kind = scode_classify(lstr);
+        uint32_t prolog_va = mem_r32(cpu, cpu->esp + 4u);
+        uint32_t loop_va   = mem_r32(cpu, cpu->esp + 8u);
+        uint32_t epilog_va = mem_r32(cpu, cpu->esp + 12u);
+        uint32_t out_ptr   = mem_r32(cpu, cpu->esp + 24u);
+        const char *pstr = (prolog_va && prolog_va < cpu->mem_size) ? (const char *)(cpu->mem + prolog_va) : "";
+        const char *lstr = (loop_va   && loop_va   < cpu->mem_size) ? (const char *)(cpu->mem + loop_va)   : "";
+        const char *estr = (epilog_va && epilog_va < cpu->mem_size) ? (const char *)(cpu->mem + epilog_va) : "";
+        uint32_t step_b = 4u;
+        int kind = scode_classify(lstr, &step_b);
+        uint32_t extra_b = scode_count_ops_bytes(pstr) + scode_count_ops_bytes(estr);
 #ifdef __PS4__
         if (kind == 0) {
             extern void ps4_trace(const char *msg);
             char sm[160];
-            snprintf(sm, sizeof(sm), "[SCode] unknown loop=\"%s\"", lstr);
+            snprintf(sm, sizeof(sm), "[SCode] unknown loop=\"%s\" pro=\"%s\" epi=\"%s\"", lstr, pstr, estr);
             ps4_trace(sm);
         }
 #endif
@@ -507,6 +532,8 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
         if (g_scode_count < MAX_SCODE_ENTRIES) {
             g_scode_entries[g_scode_count].handle = fake_h;
             g_scode_entries[g_scode_count].kind = kind;
+            g_scode_entries[g_scode_count].step_bytes = step_b;
+            g_scode_entries[g_scode_count].extra_bytes = extra_b;
             g_scode_count++;
         }
         if (out_ptr && out_ptr + 4u <= cpu->mem_size) mem_w32(cpu, out_ptr, fake_h);
@@ -519,7 +546,10 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
     if (addr == 0x01006090u) {
         uint32_t handle = mem_r32(cpu, cpu->esp + 4u);
         uint32_t data   = mem_r32(cpu, cpu->esp + 8u);
-        int kind = scode_find_kind(handle);
+        const SCodeEntry *se = scode_find_entry(handle);
+        int kind = se ? se->kind : 0;
+        uint32_t step_b = se ? se->step_bytes : 4u;
+        uint32_t extra_b = se ? se->extra_bytes : 0u;
         if (data && data + 48u <= cpu->mem_size) {
             uint32_t xit   = mem_r32(cpu, data + 0x08u);
             uint32_t yit   = mem_r32(cpu, data + 0x0Cu);
@@ -530,18 +560,18 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
             uint32_t tbl   = mem_r32(cpu, data + 0x20u);
             uint32_t reg_a = mem_r32(cpu, data + 0x24u);
             uint32_t reg_c = mem_r32(cpu, data + 0x2Cu);
-            if (xit > 0 && yit > 0 && dst && dst < cpu->mem_size) {
+            if ((xit > 0 || extra_b > 0) && yit > 0 && dst && dst < cpu->mem_size) {
                 for (uint32_t y = 0; y < yit; ++y) {
-                    if (kind == 1) { /* 4 D=S */
-                        uint32_t n = xit * 4u;
+                    if (kind == 1) { /* D=S (4/2/1 + prolog/epilog) */
+                        uint32_t n = xit * step_b + extra_b;
                         if (src && dst + n <= cpu->mem_size && src + n <= cpu->mem_size)
                             memcpy(cpu->mem + dst, cpu->mem + src, n);
                         dst = (uint32_t)((int32_t)dst + (int32_t)n + adj_d);
                         if (src) src = (uint32_t)((int32_t)src + (int32_t)n + adj_s);
-                    } else if (kind == 2) { /* 4 D=A */
-                        uint32_t n = xit * 4u;
+                    } else if (kind == 2) { /* D=A (4/2/1 + prolog/epilog) */
+                        uint32_t n = xit * step_b + extra_b;
                         if (dst + n <= cpu->mem_size) {
-                            for (uint32_t x = 0; x < xit; ++x) mem_w32(cpu, dst + x * 4u, reg_a);
+                            memset(cpu->mem + dst, (int)(reg_a & 0xFFu), n);
                         }
                         dst = (uint32_t)((int32_t)dst + (int32_t)n + adj_d);
                     } else if (kind == 3) { /* prolog: '1 W2=S W1=W2 2 D=W', loop: '1 W1=W2 W2=S W1=TW 2 D=W' */
