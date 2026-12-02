@@ -67,8 +67,13 @@ def main() -> None:
             copy(src, rel)
 
     # PS4 icon0.png (512x512 PNG24) & pic1.png (1920x1080 PNG24)
-    icon = recomp_dir / "assets/icon0.png"
-    pic1 = recomp_dir / "assets/pic1.png"
+    is_bw = "brood" in args.title.lower()
+    icon = recomp_dir / ("assets/icon0_bw.png" if is_bw else "assets/icon0.png")
+    pic1 = recomp_dir / ("assets/pic1_bw.png" if is_bw else "assets/pic1.png")
+    if not icon.is_file():
+        icon = recomp_dir / "assets/icon0.png"
+    if not pic1.is_file():
+        pic1 = recomp_dir / "assets/pic1.png"
     if icon.is_file():
         copy(icon, "sce_sys/icon0.png")
     if pic1.is_file():
