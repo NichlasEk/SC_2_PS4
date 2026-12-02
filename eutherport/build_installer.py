@@ -211,6 +211,7 @@ def main():
     for js_name in ("shared.js", "fself.js", "translator.js"):
         shutil.copyfile(TOOLS / js_name, BUILD_ASSETS / js_name)
     shutil.copyfile(ROOT / "eutherport/installer/worker.js", BUILD_ASSETS / "worker.js")
+    shutil.copyfile(ROOT / "eutherport/installer/iso_mpq.js", BUILD_ASSETS / "iso_mpq.js")
     shutil.copyfile(TOOLS / "objects.tsv", BUILD_ASSETS / "objects.tsv")
     shutil.copyfile(TOOLS / "fixture/executable.tsv", BUILD_ASSETS / "executable.tsv")
 

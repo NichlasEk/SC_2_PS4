@@ -76,10 +76,13 @@
       <div id="drop" class="drop">
         <strong id="dropTitle"></strong>
         <small id="dropSub"></small>
+        <div id="discBadges" style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:8px;font-size:12px;"></div>
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:4px;">
-          <button id="pickBtn" class="btn" type="button"></button>
-          <button id="pickZipBtn" class="btn" type="button" style="background:linear-gradient(90deg,var(--gold),#ffe58f);"></button>
+          <button id="pickIsoBtn" class="btn" type="button"></button>
+          <button id="pickBtn" class="btn" type="button" style="background:linear-gradient(90deg,var(--gold),#ffe58f);"></button>
+          <button id="pickZipBtn" class="btn" type="button" style="background:linear-gradient(90deg,#64d8ff,#9ee8ff);"></button>
         </div>
+        <input id="isoInput" type="file" accept=".iso,.bin,.ISO,.BIN" multiple hidden>
         <input id="dirInput" type="file" webkitdirectory directory multiple hidden>
         <input id="zipInput" type="file" accept=".zip" hidden>
       </div>
@@ -90,6 +93,7 @@
   </div>
 </div>
 
+<script src="/build/iso_mpq.js"></script>
 <script>
 const REQUIRED_PES = {
     'starcraft.exe': '461633b70d3c0449972c786e22cde0e7666a72c309c64296ca8133b807684d32',
@@ -101,19 +105,25 @@ const WORKER_URL = '/build/worker.js?v=1';
 
 const I18N = {
     en: {
-        sub: 'Zero copyrighted code or assets are shipped in this installer. Select your legal <strong>StarCraft: Brood War (v1.04 PC)</strong> game folder — your browser lifts all 4 x86 binaries, compiles &amp; links the PS4 executable locally, then transfers game data &amp; eboot.bin to your PS4.',
-        dropTitle: 'Select your Brood War folder or drop a .zip here',
-        dropSub: 'Supports unpacked PC folder OR a .zip containing StarCraft.exe, storm.dll, smackw32.dll, standard.snp, broodat.mpq, stardat.mpq',
+        sub: 'Zero copyrighted code or assets are shipped in this installer. Pick your legal <strong>StarCraft + Brood War CD images (.iso / .bin)</strong> — no Windows PC needed! Also supports an unpacked PC folder or .zip archive. Gives you BOTH StarCraft Original &amp; Brood War campaigns in one PS4 app.',
+        dropTitle: 'Select StarCraft + Brood War .ISO / .BIN discs (or drop here)',
+        dropSub: 'Supports .iso &amp; raw .bin CD images (pick both at once or one by one), unpacked PC folder, or .zip',
+        pickIso: 'Choose CD Images (.ISO / .BIN)',
         pick: 'Choose Folder',
-        pickZip: 'Choose .ZIP Archive',
+        pickZip: 'Choose .ZIP',
         readingZip: (n) => `Reading ZIP archive: ${n}...`,
-        waiting: 'Waiting for StarCraft: Brood War folder or .zip...',
-        readyLog: 'Ready. Open this page in Firefox or Chrome on the same network as your PS4.',
+        readingDisc: (n) => `Inspecting disc image: ${n}...`,
+        discLoaded: (kind, n) => `Loaded ${kind} disc: ${n}`,
+        needOtherDisc: (need) => `Now also select your ${need} CD image (.iso / .bin) to start!`,
+        extractingDiscs: 'Extracting StarCraft + Brood War files directly from CD images...',
+        extractingFile: (f) => `Extracting ${f} from CD...`,
+        waiting: 'Waiting for StarCraft + Brood War .iso/.bin discs, folder, or .zip...',
+        readyLog: 'Ready. Select both StarCraft & Brood War CD images (.iso/.bin) — or an installed PC folder.',
         playMusic: '♪ Play Music',
         pauseMusic: '❚❚ Pause Music',
-        missingPe: (f) => `Required file not found in selected folder: ${f}`,
+        missingPe: (f) => `Required file not found: ${f}`,
         badPe: (f, h) => `Unsupported ${f} SHA-256: ${h}`,
-        peOk: (n) => `All 4 Brood War v1.04 binaries verified! Found ${n} game files in folder.`,
+        peOk: (n) => `All 4 Brood War v1.04 binaries verified! ${n} game files ready.`,
         translating: 'Lifting 4 x86-32 binaries -> C99 in browser (WASI Python)...',
         translated: (n) => `Lifting complete (${n} generated C99 files, 6,059 functions).`,
         cached: (a, b) => `Reusing ${a}/${b} cached objects from IndexedDB.`,
@@ -132,19 +142,25 @@ const I18N = {
         errPrefix: 'ERROR: ',
     },
     sv: {
-        sub: 'Installern innehåller 0 byte upphovsrättsskyddad spelkod eller speldata. Välj din lagliga <strong>StarCraft: Brood War (v1.04 PC)</strong>-mapp — webbläsaren översätter alla 4 x86-binärer, kompilerar och länkar PS4-körfilen lokalt och skickar sedan speldata &amp; eboot.bin till din PS4.',
-        dropTitle: 'Välj din Brood War-mapp eller släpp en .zip här',
-        dropSub: 'Stöder uppackad PC-mapp ELLER ett .zip-arkiv med StarCraft.exe, storm.dll, smackw32.dll, standard.snp, broodat.mpq, stardat.mpq',
+        sub: 'Installern innehåller 0 byte upphovsrättsskyddad spelkod eller speldata. Välj dina lagliga <strong>StarCraft + Brood War CD-avbilder (.iso / .bin)</strong> direkt — inget Windows krävs! Stöder även uppackad PC-mapp eller .zip. Ger dig BÅDE StarCraft Original &amp; Brood War i samma PS4-app.',
+        dropTitle: 'Välj StarCraft + Brood War .ISO / .BIN-skivor (eller släpp här)',
+        dropSub: 'Stöder .iso &amp; råa .bin-skivavbilder (välj båda samtidigt eller en i taget), uppackad PC-mapp eller .zip',
+        pickIso: 'Välj CD-avbilder (.ISO / .BIN)',
         pick: 'Välj mapp',
-        pickZip: 'Välj .ZIP-fil',
+        pickZip: 'Välj .ZIP',
         readingZip: (n) => `Läser ZIP-arkiv: ${n}...`,
-        waiting: 'Väntar på StarCraft: Brood War-mapp eller .zip...',
-        readyLog: 'Redo. Öppna sidan i Firefox eller Chrome på samma nätverk som din PS4.',
+        readingDisc: (n) => `Läser skivavbild: ${n}...`,
+        discLoaded: (kind, n) => `Laddade ${kind}-skiva: ${n}`,
+        needOtherDisc: (need) => `Välj nu även din ${need}-skiva (.iso / .bin) för att starta!`,
+        extractingDiscs: 'Packar upp StarCraft + Brood War direkt från CD-avbilderna...',
+        extractingFile: (f) => `Packar upp ${f} från CD...`,
+        waiting: 'Väntar på StarCraft + Brood War .iso/.bin-skivor, mapp eller .zip...',
+        readyLog: 'Redo. Välj både StarCraft- och Brood War-skivorna (.iso/.bin) — eller en installerad PC-mapp.',
         playMusic: '♪ Spela musik',
         pauseMusic: '❚❚ Pausa musik',
-        missingPe: (f) => `Hittade inte obligatorisk fil i mappen: ${f}`,
+        missingPe: (f) => `Hittade inte obligatorisk fil: ${f}`,
         badPe: (f, h) => `Fel SHA-256 för ${f}: ${h}`,
-        peOk: (n) => `Alla 4 Brood War v1.04-binärer verifierade! Hittade ${n} spelfiler i mappen.`,
+        peOk: (n) => `Alla 4 Brood War v1.04-binärer verifierade! ${n} spelfiler klara.`,
         translating: 'Översätter 4 x86-32-binärer -> C99 i webbläsaren (WASI Python)...',
         translated: (n) => `Översättning klar (${n} genererade C99-filer, 6 059 funktioner).`,
         cached: (a, b) => `Återanvänder ${a}/${b} cachelagrade objekt från IndexedDB.`,
@@ -167,12 +183,16 @@ const I18N = {
 let lang = localStorage.getItem('eutherport_lang') || 'sv';
 const t = () => I18N[lang] || I18N.en;
 let building = false;
+let pickedDiscs = { sc1: null, bw: null };
 
 const music = document.getElementById('music');
 const musicBtn = document.getElementById('musicBtn');
 const dropEl = document.getElementById('drop');
+const discBadgesEl = document.getElementById('discBadges');
+const isoInput = document.getElementById('isoInput');
 const dirInput = document.getElementById('dirInput');
 const zipInput = document.getElementById('zipInput');
+const pickIsoBtn = document.getElementById('pickIsoBtn');
 const pickBtn = document.getElementById('pickBtn');
 const pickZipBtn = document.getElementById('pickZipBtn');
 const barEl = document.getElementById('bar');
@@ -264,6 +284,7 @@ function applyLang() {
     document.getElementById('subText').innerHTML = t().sub;
     document.getElementById('dropTitle').textContent = t().dropTitle;
     document.getElementById('dropSub').textContent = t().dropSub;
+    pickIsoBtn.textContent = t().pickIso;
     pickBtn.textContent = t().pick;
     pickZipBtn.textContent = t().pickZip;
     updateMusicLabel();
@@ -460,14 +481,129 @@ async function parseZipFile(zipFile) {
     return entries;
 }
 
-async function runBuild(source, isZip) {
+function updateDiscBadges() {
+    const mk = (ok, label) => `<span style="padding:3px 10px;border-radius:999px;border:1px solid ${ok ? 'rgba(56,255,122,.7)' : 'rgba(255,255,255,.18)'};background:${ok ? 'rgba(56,255,122,.16)' : 'rgba(255,255,255,.04)'};color:${ok ? '#8bffb0' : '#97c4a6'};">${ok ? '✓ ' : '○ '}${label}</span>`;
+    if (!pickedDiscs.sc1 && !pickedDiscs.bw) { discBadgesEl.innerHTML = ''; return; }
+    discBadgesEl.innerHTML =
+        mk(!!pickedDiscs.sc1, pickedDiscs.sc1 ? 'StarCraft CD: ' + pickedDiscs.sc1.file.name : 'StarCraft CD (.iso/.bin)') +
+        mk(!!pickedDiscs.bw, pickedDiscs.bw ? 'Brood War CD: ' + pickedDiscs.bw.file.name : 'Brood War CD (.iso/.bin)');
+}
+
+async function extractEntriesFromDiscs(sc1Disc, bwDisc) {
+    log(t().extractingDiscs);
+    setProgress(2, t().extractingDiscs);
+    const enc = new TextEncoder();
+    const entries = [];
+
+    // 1. Open Brood War INSTALL.EXE MPQ -> extract 5 DLL/EXE binaries + broodat.mpq
+    const bwInstall = bwDisc.files['install.exe'];
+    if (!bwInstall) throw new Error('INSTALL.EXE not found on Brood War CD');
+    const bwMpq = await IsoMpq.openMpqInIso(bwDisc, bwInstall);
+    const bwExtractList = [
+        ['files\\starcraft.exe', 'StarCraft.exe'],
+        ['files\\storm.dll',     'storm.dll'],
+        ['files\\smackw32.dll',  'smackw32.dll'],
+        ['files\\standard.snp',  'standard.snp'],
+        ['files\\local.dll',     'local.dll'],
+        ['files\\broodat.mpq',   'broodat.mpq'],
+    ];
+    for (const [mpqPath, rel] of bwExtractList) {
+        setProgress(3, t().extractingFile(rel));
+        const bytes = await bwMpq.readFile(mpqPath);
+        entries.push({ rel, size: bytes.length, readBlob: async () => new Blob([bytes]), cachedBytes: bytes });
+    }
+
+    // 2. Open StarCraft Original INSTALL.EXE MPQ -> extract stardat.mpq + 8 fonts
+    const scInstall = sc1Disc.files['install.exe'];
+    if (!scInstall) throw new Error('INSTALL.EXE not found on StarCraft CD');
+    const scMpq = await IsoMpq.openMpqInIso(sc1Disc, scInstall);
+    setProgress(4, t().extractingFile('stardat.mpq'));
+    const stardatBytes = await scMpq.readFile('files\\stardat.mpq');
+    entries.push({ rel: 'stardat.mpq', size: stardatBytes.length, readBlob: async () => new Blob([stardatBytes]) });
+
+    const fontNames = ['font8.fnt', 'font10.fnt', 'font12.fnt', 'font14.fnt', 'font16.fnt', 'font16x.fnt', 'font32.fnt', 'font50.fnt'];
+    const patchEntries = [];
+    for (const fn of fontNames) {
+        const fb = await scMpq.readFile('files\\font\\' + fn);
+        entries.push({ rel: 'font/' + fn, size: fb.length, readBlob: async () => new Blob([fb]) });
+        patchEntries.push(['font\\' + fn, fb]);
+    }
+    const gid = enc.encode('4606983203938\0');
+    const clh = enc.encode('Commander\0');
+    const ccd = enc.encode('sgubon\0');
+    entries.push({ rel: 'font/font.gid', size: gid.length, readBlob: async () => new Blob([gid]) });
+    entries.push({ rel: 'font/font.clh', size: clh.length, readBlob: async () => new Blob([clh]) });
+    entries.push({ rel: 'font/font.ccd', size: ccd.length, readBlob: async () => new Blob([ccd]) });
+    patchEntries.push(['font\\font.gid', gid], ['font\\font.clh', clh], ['font\\font.ccd', ccd]);
+
+    const patchRt = IsoMpq.buildMpq(patchEntries);
+    entries.push({ rel: 'patch_rt.mpq', size: patchRt.length, readBlob: async () => new Blob([patchRt]) });
+
+    // 3. Lazy-stream Brood War INSTALL.EXE (540 MB) as install.exe (skipped automatically if already on PS4!)
+    entries.push({
+        rel: 'install.exe',
+        size: bwInstall.size,
+        readBlob: async () => await bwDisc.getIsoFileBlob(bwInstall, (p) => {
+            setProgress(82 + p * 10, t().extractingFile(`install.exe (${Math.round(p * 100)}%)`));
+        }),
+    });
+    return entries;
+}
+
+async function handleDiscFiles(fileList) {
+    if (building) return;
+    try {
+        for (const file of fileList) {
+            log(t().readingDisc(file.name));
+            const disc = await IsoMpq.openIsoDisc(file);
+            const vol = (disc.volId || '').toUpperCase();
+            if (vol.includes('BROOD') || (disc.files['bw.ico'])) {
+                pickedDiscs.bw = { file, disc };
+                log(t().discLoaded('Brood War', file.name), 'ok');
+            } else if (vol.includes('STARCRAFT') || (disc.files['sc.ico'])) {
+                pickedDiscs.sc1 = { file, disc };
+                log(t().discLoaded('StarCraft', file.name), 'ok');
+            } else {
+                // Fallback: inspect INSTALL.EXE MPQ for broodat.mpq vs stardat.mpq
+                const inst = disc.files['install.exe'];
+                if (!inst) throw new Error('Not a StarCraft or Brood War CD image: ' + file.name);
+                const mpq = await IsoMpq.openMpqInIso(disc, inst);
+                if (mpq.lookup('files\\broodat.mpq') >= 0) {
+                    pickedDiscs.bw = { file, disc };
+                    log(t().discLoaded('Brood War', file.name), 'ok');
+                } else if (mpq.lookup('files\\stardat.mpq') >= 0) {
+                    pickedDiscs.sc1 = { file, disc };
+                    log(t().discLoaded('StarCraft', file.name), 'ok');
+                } else {
+                    throw new Error('Unrecognized StarCraft CD image: ' + file.name);
+                }
+            }
+            updateDiscBadges();
+        }
+        if (pickedDiscs.sc1 && pickedDiscs.bw) {
+            await runBuild(pickedDiscs, 'discs');
+        } else {
+            const need = pickedDiscs.sc1 ? 'Brood War' : 'StarCraft';
+            phaseEl.textContent = t().needOtherDisc(need);
+            log(t().needOtherDisc(need));
+        }
+    } catch (err) {
+        log(t().errPrefix + (err && err.message ? err.message : String(err)), 'err');
+        phaseEl.textContent = t().aborted;
+    }
+}
+
+async function runBuild(source, mode) {
     if (building) return;
     building = true;
+    pickIsoBtn.disabled = true;
     pickBtn.disabled = true;
     pickZipBtn.disabled = true;
     try {
         let entries = [];
-        if (isZip) {
+        if (mode === 'discs') {
+            entries = await extractEntriesFromDiscs(source.sc1.disc, source.bw.disc);
+        } else if (mode === 'zip') {
             log(t().readingZip(source.name));
             setProgress(2, t().readingZip(source.name));
             entries = await parseZipFile(source);
@@ -477,7 +613,7 @@ async function runBuild(source, isZip) {
                 const slash = rawRel.indexOf('/');
                 const rel = slash >= 0 ? rawRel.slice(slash + 1) : rawRel;
                 if (!rel || rel.startsWith('.')) continue;
-                entries.push({ rel, readBlob: async () => f });
+                entries.push({ rel, size: f.size, readBlob: async () => f });
             }
         }
 
@@ -485,7 +621,7 @@ async function runBuild(source, isZip) {
         for (const [peName, expectedSha] of Object.entries(REQUIRED_PES)) {
             const ent = entries.find(e => e.rel.toLowerCase() === peName);
             if (!ent) throw new Error(t().missingPe(peName));
-            const bytes = new Uint8Array(await (await ent.readBlob()).arrayBuffer());
+            const bytes = ent.cachedBytes || new Uint8Array(await (await ent.readBlob()).arrayBuffer());
             const sha = sha256Hex(bytes);
             if (sha !== expectedSha) throw new Error(t().badPe(peName, sha));
             peBytes[peName] = bytes;
@@ -587,8 +723,12 @@ async function runBuild(source, isZip) {
 
         let uploaded = 0, skipped = 0;
         for (let i = 0; i < entries.length; i++) {
-            const { rel, readBlob } = entries[i];
+            const { rel, size, readBlob } = entries[i];
             if (rel.toLowerCase().startsWith('characters/') || rel.toLowerCase().startsWith('save/')) continue;
+            if (typeof size === 'number' && size > 0) {
+                const hr = await fetch('/has?path=' + encodeURIComponent(rel) + '&size=' + size);
+                if (hr.ok && (await hr.json()).exists) { skipped++; continue; }
+            }
             setProgress(68 + (i / entries.length) * 24, t().uploadingData(i + 1, entries.length, rel));
             const blob = await readBlob();
             const r = await fetch('/upload/file?path=' + encodeURIComponent(rel), {
@@ -612,23 +752,29 @@ async function runBuild(source, isZip) {
         phaseEl.textContent = t().aborted;
     } finally {
         building = false;
+        pickIsoBtn.disabled = false;
         pickBtn.disabled = false;
         pickZipBtn.disabled = false;
     }
 }
 
+pickIsoBtn.onclick = () => isoInput.click();
 pickBtn.onclick = () => dirInput.click();
 pickZipBtn.onclick = () => zipInput.click();
-dirInput.onchange = () => { if (dirInput.files && dirInput.files.length) runBuild(dirInput.files, false); };
-zipInput.onchange = () => { if (zipInput.files && zipInput.files.length) runBuild(zipInput.files[0], true); };
+isoInput.onchange = () => { if (isoInput.files && isoInput.files.length) handleDiscFiles(isoInput.files); isoInput.value = ''; };
+dirInput.onchange = () => { if (dirInput.files && dirInput.files.length) runBuild(dirInput.files, 'dir'); };
+zipInput.onchange = () => { if (zipInput.files && zipInput.files.length) runBuild(zipInput.files[0], 'zip'); };
 dropEl.ondragover = (e) => { e.preventDefault(); dropEl.classList.add('drag'); };
 dropEl.ondragleave = () => dropEl.classList.remove('drag');
 dropEl.ondrop = (e) => {
     e.preventDefault();
     dropEl.classList.remove('drag');
     const files = e.dataTransfer && e.dataTransfer.files;
-    if (files && files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
-        runBuild(files[0], true);
+    if (!files || !files.length) return;
+    const isos = Array.from(files).filter(f => /\.(iso|bin)$/i.test(f.name));
+    if (isos.length > 0) { handleDiscFiles(isos); return; }
+    if (files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
+        runBuild(files[0], 'zip');
     }
 };
 </script>

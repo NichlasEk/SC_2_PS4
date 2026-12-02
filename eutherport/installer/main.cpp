@@ -339,6 +339,23 @@ private:
                 sendText(fd, 404, "Not Found", "text/plain", "Not found");
             return;
         }
+        if (method == "GET" && path == "/has") {
+            std::string rel;
+            uint64_t want_sz = 0;
+            size_t p = 0;
+            while (p < query.size()) {
+                size_t amp = query.find('&', p);
+                std::string kv = query.substr(p, amp == std::string::npos ? std::string::npos : amp - p);
+                if (kv.rfind("path=", 0) == 0) rel = urlDecode(kv.substr(5));
+                else if (kv.rfind("size=", 0) == 0) want_sz = std::strtoull(kv.c_str() + 5, nullptr, 10);
+                if (amp == std::string::npos) break;
+                p = amp + 1;
+            }
+            uint64_t existing_sz = 0;
+            bool ok = safeRelative(rel) && GetFileSize(data_root_ + "/" + rel, existing_sz) && existing_sz == want_sz;
+            sendText(fd, 200, "OK", "application/json", ok ? "{\"exists\":true}" : "{\"exists\":false}");
+            return;
+        }
         if (method == "POST" && path == "/upload/file") {
             std::string rel;
             if (query.rfind("path=", 0) == 0) rel = urlDecode(query.substr(5));
