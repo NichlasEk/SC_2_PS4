@@ -694,6 +694,18 @@ void recomp_call(RecompCpu *cpu, uint32_t addr) {
         return;
     }
 
+    /* Brood War v1.04: tiny 13-byte dialog focus-next helper (passed via edx to 0x004d6360) */
+    if (addr == 0x004d6350u) {
+        uint32_t a = mem_r32(cpu, cpu->ecx);
+        if (!a) {
+            a = mem_r32(cpu, cpu->ecx + 0x32u);
+            a = mem_r32(cpu, a + 0x42u);
+        }
+        cpu->eax = a;
+        cpu->esp += 4u;
+        return;
+    }
+
     /* Brood War v1.04: font.gid / font.clh / font.ccd in our patch_rt.mpq are already plaintext */
     if (addr == 0x0040c1b0u) {
         uint32_t ret_va = mem_r32(cpu, cpu->esp);
