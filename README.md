@@ -28,6 +28,13 @@ A **static x86-32 → C99 recompilation** bringing **StarCraft (1998)** and **St
 
 ## Screenshots
 
+### Gameplay & Menus (Static Recompilation)
+| Title Screen | Main Menu |
+| :---: | :---: |
+| ![Brood War Title Screen](docs/screenshots/broodwar-title.png) | ![Brood War Main Menu](docs/screenshots/broodwar-menu.png) |
+| **Protoss Mission Briefing** | **In-Game Gameplay (Zeratul)** |
+| ![Brood War Protoss Briefing](docs/screenshots/broodwar-briefing.png) | ![Brood War Gameplay](docs/screenshots/broodwar-gameplay.png) |
+
 ### EutherPort PS4 Installer (running in `shadPS4`)
 ![EutherPort PS4 Cracktro Installer in shadPS4](docs/screenshots/shadps4-installer.png)
 
