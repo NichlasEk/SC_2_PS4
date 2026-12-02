@@ -2,9 +2,12 @@
 #include "recomp_hal.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static pthread_mutex_t g_com_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static inline uint32_t arg32(const RecompCpu *cpu, int idx) {
     return mem_r32(cpu, cpu->esp + 4u + (uint32_t)idx * 4u);
@@ -118,6 +121,7 @@ static void update_all_ds3d_bufs(void) {
 }
 
 static uint32_t make_com_object(RecompCpu *cpu, uint32_t iface_id, uint32_t extra_bytes) {
+    pthread_mutex_lock(&g_com_mtx);
     if (g_vtables[iface_id] == 0) {
         uint32_t vt = recomp_heap_alloc(cpu, COM_SLOTS_PER_IFACE * 4u, 1);
         for (uint32_t i = 0; i < COM_SLOTS_PER_IFACE; ++i) {
@@ -129,6 +133,7 @@ static uint32_t make_com_object(RecompCpu *cpu, uint32_t iface_id, uint32_t extr
     uint32_t obj = recomp_heap_alloc(cpu, 16u + extra_bytes, 1);
     mem_w32(cpu, obj, g_vtables[iface_id]);
     mem_w32(cpu, obj + 4, 1u); /* initial refcount */
+    pthread_mutex_unlock(&g_com_mtx);
     return obj;
 }
 

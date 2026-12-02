@@ -96,6 +96,9 @@ static void ovl_handle_input(uint32_t prev, uint32_t curr,
                              uint32_t btn_options) {
     int prev_combo = ((prev & btn_l3) && (prev & btn_r3));
     int curr_combo = ((curr & btn_l3) && (curr & btn_r3));
+    uint32_t pressed = curr & ~prev;
+
+    /* L3+R3 toggles full StarCraft PS4 Menu */
     if (curr_combo && !prev_combo) {
         if (g_ovl_kbd_open) {
             g_ovl_kbd_open = 0;
@@ -106,7 +109,15 @@ static void ovl_handle_input(uint32_t prev, uint32_t curr,
         return;
     }
 
-    uint32_t pressed = curr & ~prev;
+    /* Single-click L3 (without R3) directly toggles the Virtual Keyboard! */
+    if ((pressed & btn_l3) && !(curr & btn_r3) && !g_ovl_open) {
+        g_ovl_kbd_open = !g_ovl_kbd_open;
+        if (g_ovl_kbd_open) {
+            g_kbd_preview_len = 0;
+            g_kbd_preview[0] = '\0';
+        }
+        return;
+    }
 
     if (g_ovl_kbd_open) {
         if (pressed & btn_up)    g_kbd_row = (g_kbd_row + 3) % 4;
