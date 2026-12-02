@@ -700,30 +700,61 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
                 ta->param = param;
                 ta->tid = tid;
                 pthread_t pt;
-                if (pthread_create(&pt, NULL, sc_guest_thread_trampoline, ta) == 0) {
+                pthread_attr_t pattr;
+                pthread_attr_init(&pattr);
+                pthread_attr_setstacksize(&pattr, 2u * 1024u * 1024u);
+#ifdef __PS4__
+                {
+                    extern void ps4_trace(const char *msg);
+                    char tm[128];
+                    snprintf(tm, sizeof(tm), "[thr] CreateThread start=0x%08x real=0x%08x", start, real_fn);
+                    ps4_trace(tm);
+                }
+#endif
+                if (pthread_create(&pt, &pattr, sc_guest_thread_trampoline, ta) == 0) {
                     pthread_detach(pt);
                 } else {
                     free(ta);
                 }
+                pthread_attr_destroy(&pattr);
             }
         }
         sc_stdcall_ret(cpu, 6, 0x42000000u + (tid & 0xFFu));
         return 1;
     }
+extern void recomp_files_lock(void);
+extern void recomp_files_unlock(void);
+
     if (strcmp(name, "GetFileSize") == 0) {
         uint32_t h = sc_arg32(cpu, 0), hi_ptr = sc_arg32(cpu, 1);
         FILE *fp = recomp_get_file_by_handle(h);
         if (!fp) { sc_stdcall_ret(cpu, 2, 0xFFFFFFFFu); return 1; }
+        recomp_files_lock();
         long cur = ftell(fp);
         fseek(fp, 0, SEEK_END);
         long sz = ftell(fp);
         fseek(fp, cur, SEEK_SET);
+        recomp_files_unlock();
         if (hi_ptr) mem_w32(cpu, hi_ptr, 0u);
         sc_stdcall_ret(cpu, 2, (uint32_t)sz);
         return 1;
     }
     if (strcmp(name, "CreateFileMappingA") == 0) {
         uint32_t hfile = sc_arg32(cpu, 0);
+        FILE *fp = recomp_get_file_by_handle(hfile);
+        if (fp) {
+            recomp_files_lock();
+            long cur = ftell(fp);
+            fseek(fp, 0, SEEK_END);
+            long fsz = ftell(fp);
+            fseek(fp, cur, SEEK_SET);
+            recomp_files_unlock();
+            if (fsz > 128L * 1024L * 1024L) {
+                /* Refuse to map huge archives (e.g. 573 MB install.exe); storm.dll falls back to ReadFile! */
+                sc_stdcall_ret(cpu, 6, 0);
+                return 1;
+            }
+        }
         for (int i = 0; i < MAX_FILE_MAPPINGS; ++i) {
             if (!g_mappings[i].used) {
                 g_mappings[i].used = 1;
@@ -743,16 +774,18 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
             FileMapping *m = &g_mappings[hmap - MAPPING_HANDLE_BASE];
             FILE *fp = recomp_get_file_by_handle(m->hfile);
             if (fp) {
+                recomp_files_lock();
                 long cur = ftell(fp);
                 fseek(fp, 0, SEEK_END);
                 long fsz = ftell(fp);
                 uint32_t sz = nbytes ? nbytes : (uint32_t)(fsz - (long)off_lo);
-                uint32_t va = recomp_heap_alloc(cpu, sz, 0);
+                uint32_t va = (sz <= 128u * 1024u * 1024u) ? recomp_heap_alloc(cpu, sz, 0) : 0u;
                 if (va) {
                     fseek(fp, (long)off_lo, SEEK_SET);
                     (void)fread(cpu->mem + va, 1, sz, fp);
                 }
                 fseek(fp, cur, SEEK_SET);
+                recomp_files_unlock();
                 m->va = va;
                 sc_stdcall_ret(cpu, 5, va);
                 return 1;
@@ -1398,12 +1431,16 @@ int recomp_win32_sc_dispatch(RecompCpu *cpu, const char *dll, const char *name) 
                         s->mem_size = cpu->mem_size;
                         s->active = 1;
                         pthread_t pt;
-                        if (pthread_create(&pt, NULL, mm_timer_thread, s) == 0) {
+                        pthread_attr_t pattr;
+                        pthread_attr_init(&pattr);
+                        pthread_attr_setstacksize(&pattr, 1024u * 1024u);
+                        if (pthread_create(&pt, &pattr, mm_timer_thread, s) == 0) {
                             pthread_detach(pt);
                             tid = s->id;
                         } else {
                             s->active = 0;
                         }
+                        pthread_attr_destroy(&pattr);
                     }
                     break;
                 }

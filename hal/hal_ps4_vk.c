@@ -1,5 +1,4 @@
 #include "recomp_hal.h"
-#include "gpu.h"
 #include "ps4_overlay.h"
 
 #include <math.h>
@@ -7,63 +6,114 @@
 #include <orbis/Pad.h>
 #include <orbis/SystemService.h>
 #include <orbis/UserService.h>
+#include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_HAL_TEXTURES 4096
-#define MAX_AUDIO_BUFS   256
+#define MAX_AUDIO_BUFS 256
+#define VO_WIDTH       1920
+#define VO_HEIGHT      1080
+#define VO_BUFFERS     3
+#define VO_ALIGN       0x200000u
 
 /* --------------------------------------------------------------------------
- * Graphics state (SceneGpu Vulkan/OpenGNM backend)
+ * Native PS4 Triple-Buffered 1080p sceVideoOut (2D Software Blit)
  * -------------------------------------------------------------------------- */
-typedef struct Ps4TexSlot {
-    int      used;
-    int      uploaded;
-    unsigned gpu_mat;
-    int      w, h;
-} Ps4TexSlot;
+static int               g_vo_handle = -1;
+static OrbisKernelEqueue g_vo_queue = 0;
+static off_t             g_vo_dm_off = -1;
+static void             *g_vo_base = NULL;
+static uint32_t         *g_vo_scanout[VO_BUFFERS];
+static size_t            g_vo_mem_size = 0;
+static int64_t           g_vo_flips = 0;
+static int               g_vo_registered = 0;
+static int               g_vo_last_aspect = -1;
 
-static SceneGpu  *g_gpu = NULL;
-static Ps4TexSlot g_tex[MAX_HAL_TEXTURES];
-static unsigned   g_deferred_free[MAX_HAL_TEXTURES];
-static size_t     g_deferred_free_count = 0;
+/* CPU-side game framebuffer (BGRA/ARGB32: 0xFFRRGGBB in little-endian = B,G,R,A) */
+static uint32_t         *g_fb = NULL;
+static int               g_fb_w = 640;
+static int               g_fb_h = 480;
+static int               g_fb_dirty = 0;
+static uint32_t          g_next_tex_id = 1;
 
-static int g_width = 640;
-static int g_height = 480;
-static int g_max_frames = 0;
-static int g_frame_count = 0;
-static int g_auto_demo = 0;
-static uint32_t g_last_present_ms = 0;
-static uint32_t g_last_poll_ms = 0;
+static uint16_t          g_lut_x43[1440];
+static uint16_t          g_lut_x169[1920];
+static uint16_t          g_lut_y[1080];
+static int               g_lut_w = 0, g_lut_h = 0;
 
-/* D3D7 render state mirror */
-static uint32_t g_bound_tex[2] = {0, 0};
-static int      g_alpha_blend = 0;
-static int      g_alpha_test = 0;
-static int      g_colorkey_enable = 0;
-static uint32_t g_alpha_ref = 0;
-static uint32_t g_src_blend = 2;
-static uint32_t g_dst_blend = 1;
-static int      g_z_enable = 1;
-static int      g_z_write = 1;
+static int               g_width = 640;
+static int               g_height = 480;
+static int               g_max_frames = 0;
+static int               g_frame_count = 0;
+static uint32_t          g_last_present_ms = 0;
+static uint32_t          g_last_poll_ms = 0;
 
-typedef struct DrawList {
-    SceneVertex *verts;
-    size_t       vcount;
-    size_t       vcap;
-    SceneBatch  *batches;
-    size_t       bcount;
-    size_t       bcap;
-} DrawList;
+static uint32_t         *g_cur_scanout = NULL;
 
-static DrawList g_world = {0};
-static DrawList g_overlay = {0};
-static SceneVertex *g_submit_verts = NULL;
-static size_t       g_submit_vcap = 0;
-static SceneBatch  *g_submit_batches = NULL;
-static size_t       g_submit_bcap = 0;
+static void rebuild_scale_luts(int sw, int sh) {
+    if (sw <= 0 || sh <= 0) return;
+    if (sw == g_lut_w && sh == g_lut_h) return;
+    for (int x = 0; x < 1440; ++x) g_lut_x43[x]  = (uint16_t)((x * sw) / 1440);
+    for (int x = 0; x < 1920; ++x) g_lut_x169[x] = (uint16_t)((x * sw) / 1920);
+    for (int y = 0; y < 1080; ++y) g_lut_y[y]    = (uint16_t)((y * sh) / 1080);
+    g_lut_w = sw;
+    g_lut_h = sh;
+}
+
+static int ps4_video_init(void) {
+    extern void ps4_trace(const char *msg);
+    const size_t img_size = (size_t)VO_WIDTH * VO_HEIGHT * 4u;
+    g_vo_mem_size = (img_size * VO_BUFFERS + VO_ALIGN - 1u) & ~((size_t)VO_ALIGN - 1u);
+
+    g_vo_handle = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, NULL);
+    if (g_vo_handle < 0) {
+        ps4_trace("  [vo-ERR] sceVideoOutOpen failed");
+        return -1;
+    }
+    if (sceKernelCreateEqueue(&g_vo_queue, "sc-flips") < 0 ||
+        sceVideoOutAddFlipEvent(g_vo_queue, g_vo_handle, NULL) < 0 ||
+        sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), g_vo_mem_size,
+                                      VO_ALIGN, 3 /* WB_ONION */, &g_vo_dm_off) < 0 ||
+        sceKernelMapDirectMemory(&g_vo_base, g_vo_mem_size, 0x33, 0, g_vo_dm_off, VO_ALIGN) < 0) {
+        ps4_trace("  [vo-ERR] DirectMemory / Equeue failed");
+        return -1;
+    }
+    memset(g_vo_base, 0, g_vo_mem_size);
+    void *ptrs[VO_BUFFERS];
+    for (int i = 0; i < VO_BUFFERS; ++i) {
+        g_vo_scanout[i] = (uint32_t *)((uint8_t *)g_vo_base + (size_t)i * img_size);
+        ptrs[i] = g_vo_scanout[i];
+    }
+    OrbisVideoOutBufferAttribute attr;
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000u /* B8G8R8A8_SRGB */, 1, 0, VO_WIDTH, VO_HEIGHT, VO_WIDTH);
+    if (sceVideoOutRegisterBuffers(g_vo_handle, 0, ptrs, VO_BUFFERS, &attr) < 0) {
+        ps4_trace("  [vo-ERR] sceVideoOutRegisterBuffers failed");
+        return -1;
+    }
+    g_vo_registered = 1;
+    sceVideoOutSetFlipRate(g_vo_handle, 0);
+    g_fb = (uint32_t *)calloc(640u * 480u, sizeof(uint32_t));
+    rebuild_scale_luts(640, 480);
+    ps4_trace("  [vo] 1080p triple-buffered sceVideoOut OK");
+    return 0;
+}
+
+static void ps4_video_shutdown(void) {
+    if (g_vo_registered) sceVideoOutUnregisterBuffers(g_vo_handle, 0);
+    if (g_vo_handle >= 0) sceVideoOutClose(g_vo_handle);
+    if (g_vo_queue) sceKernelDeleteEqueue(g_vo_queue);
+    if (g_vo_base) sceKernelMunmap(g_vo_base, g_vo_mem_size);
+    if (g_vo_dm_off >= 0) sceKernelReleaseDirectMemory(g_vo_dm_off, g_vo_mem_size);
+    free(g_fb);
+    g_fb = NULL;
+    g_vo_registered = 0;
+    g_vo_handle = -1;
+    g_vo_queue = 0;
+    g_vo_base = NULL;
+    g_vo_dm_off = -1;
+}
 
 /* --------------------------------------------------------------------------
  * Input state (ScePad -> StarCraft Win32 virtual mouse + keyboard)
@@ -130,9 +180,6 @@ int hal_pop_win32_key(uint32_t *out_vk, int *out_down, int remove) {
 }
 
 uint32_t hal_get_time_ms(void) {
-    if (g_auto_demo) {
-        return 1000u + (uint32_t)g_frame_count * 50u;
-    }
     return (uint32_t)(sceKernelGetProcessTime() / 1000ull);
 }
 
@@ -280,10 +327,9 @@ static void ps4_audio_init(void) {
  * -------------------------------------------------------------------------- */
 int hal_init(int width, int height, const char *title, int headless, const char *screenshot_path, int max_frames) {
     (void)title; (void)headless; (void)screenshot_path;
-    g_width = width > 0 ? width : 854;
+    g_width = width > 0 ? width : 640;
     g_height = height > 0 ? height : 480;
     g_max_frames = max_frames;
-    g_auto_demo = (getenv("RECOMP_AUTO_START") != NULL);
 
     extern void ps4_trace(const char *msg);
     ps4_trace("  [hal] sceUserServiceInitialize");
@@ -300,20 +346,11 @@ int hal_init(int width, int height, const char *title, int headless, const char 
         ps4_audio_init();
     }
 
-    ps4_trace("  [hal] scene_gpu_create");
-    static const unsigned char white_px[4] = {255, 255, 255, 255};
-    SceneTexture init_tex = { 1, 1, white_px, 0 };
-    g_gpu = scene_gpu_create(131072, &init_tex, 1);
-    if (!g_gpu) {
-        ps4_trace("  [hal-ERR] scene_gpu_create failed");
-        fprintf(stderr, "[hal-ps4] scene_gpu_create failed\n");
+    ps4_trace("  [hal] ps4_video_init");
+    if (ps4_video_init() != 0) {
         return -1;
     }
-    ps4_trace("  [hal] scene_gpu_create OK, hiding splash screen");
     sceSystemServiceHideSplashScreen();
-
-    fprintf(stderr, "[hal-ps4] Vulkan/OpenGNM HAL initialized (game=%dx%d, pad=%d, audio=%d)\n",
-            g_width, g_height, g_pad_handle, g_audio_port);
     return 0;
 }
 
@@ -333,13 +370,7 @@ void hal_shutdown(void) {
         scePadClose(g_pad_handle);
         g_pad_handle = -1;
     }
-    if (g_gpu) {
-        scene_gpu_destroy(g_gpu);
-        g_gpu = NULL;
-    }
-    free(g_world.verts); free(g_world.batches);
-    free(g_overlay.verts); free(g_overlay.batches);
-    free(g_submit_verts); free(g_submit_batches);
+    ps4_video_shutdown();
 }
 
 /* --------------------------------------------------------------------------
@@ -350,7 +381,7 @@ static void edge_vk_char(uint32_t prev, uint32_t curr, uint32_t mask, uint32_t v
     int c = (curr & mask) != 0;
     if (c != p) {
         push_win32_key(vk, c);
-        if (c && ch) recomp_post_win32_msg(0, 0x0102u, ch, 1u); /* WM_CHAR */
+        if (c && ch) recomp_post_win32_msg(0, 0x0102u, ch, 1u);
     }
 }
 
@@ -366,6 +397,10 @@ static void pump_ovl_typed_text(void) {
         recomp_post_win32_msg(0, 0x0100u, 0x0Du, 1u);
         recomp_post_win32_msg(0, 0x0102u, 0x0Du, 1u);
         recomp_post_win32_msg(0, 0x0101u, 0x0Du, 0xC0000001u);
+    } else if (c == '\b') {
+        recomp_post_win32_msg(0, 0x0100u, 0x08u, 1u);
+        recomp_post_win32_msg(0, 0x0102u, 0x08u, 1u);
+        recomp_post_win32_msg(0, 0x0101u, 0x08u, 0xC0000001u);
     } else {
         uint32_t vk = (uint32_t)(unsigned char)c;
         if (c >= 'a' && c <= 'z') vk = (uint32_t)(c - 'a' + 'A');
@@ -380,7 +415,7 @@ void hal_poll_input(HalInput *out) {
 
     uint32_t now = hal_get_time_ms();
     uint32_t dt_ms = (g_last_poll_ms > 0 && now >= g_last_poll_ms) ? (now - g_last_poll_ms) : 16u;
-    if (dt_ms < 8u) return; /* Avoid over-polling on bursty Win32 PeekMessage loops */
+    if (dt_ms < 8u) return;
     if (dt_ms > 50u) dt_ms = 50u;
     g_last_poll_ms = now;
 
@@ -392,21 +427,23 @@ void hal_poll_input(HalInput *out) {
     ovl_handle_input(g_prev_buttons, b,
                      ORBIS_PAD_BUTTON_L3, ORBIS_PAD_BUTTON_R3,
                      ORBIS_PAD_BUTTON_UP, ORBIS_PAD_BUTTON_DOWN,
-                     ORBIS_PAD_BUTTON_CROSS, ORBIS_PAD_BUTTON_CIRCLE);
+                     ORBIS_PAD_BUTTON_LEFT, ORBIS_PAD_BUTTON_RIGHT,
+                     ORBIS_PAD_BUTTON_CROSS, ORBIS_PAD_BUTTON_CIRCLE,
+                     ORBIS_PAD_BUTTON_SQUARE, ORBIS_PAD_BUTTON_TRIANGLE,
+                     ORBIS_PAD_BUTTON_OPTIONS);
 
-    if (g_ovl_open) {
+    pump_ovl_typed_text();
+
+    if (g_ovl_open || g_ovl_kbd_open) {
         g_prev_buttons = b;
         return;
     }
 
-    pump_ovl_typed_text();
-
-    /* Modifiers: R2 = Shift, L2 = Precision cursor / Ctrl for control group bind */
     int l2_held = ok && ((b & ORBIS_PAD_BUTTON_L2) || pad.analogButtons.l2 > 80);
     int r2_held = ok && ((b & ORBIS_PAD_BUTTON_R2) || pad.analogButtons.r2 > 80);
     uint32_t prev_r2 = (g_vk_down[0x10] != 0);
     if ((uint32_t)r2_held != prev_r2) {
-        push_win32_key(0x10u, r2_held); /* VK_SHIFT */
+        push_win32_key(0x10u, r2_held);
     }
     if (r2_held) g_mouse_mk |= 0x0004u; else g_mouse_mk &= ~0x0004u;
 
@@ -439,22 +476,22 @@ void hal_poll_input(HalInput *out) {
                 g_mouse_x = nx;
                 g_mouse_y = ny;
                 uint32_t lp = ((uint32_t)(g_mouse_y & 0xFFFF) << 16) | (uint32_t)(g_mouse_x & 0xFFFF);
-                recomp_post_win32_msg(0, 0x0200u, g_mouse_mk, lp); /* WM_MOUSEMOVE */
+                recomp_post_win32_msg(0, 0x0200u, g_mouse_mk, lp);
             }
         }
     }
 
     uint32_t lp = ((uint32_t)(g_mouse_y & 0xFFFF) << 16) | (uint32_t)(g_mouse_x & 0xFFFF);
 
-    /* Cross -> Left Mouse Button (with double-tap -> WM_LBUTTONDBLCLK) */
+    /* Cross -> Left Mouse Button */
     int prev_x = (g_prev_buttons & ORBIS_PAD_BUTTON_CROSS) != 0;
     int curr_x = (b & ORBIS_PAD_BUTTON_CROSS) != 0;
     if (curr_x != prev_x) {
-        g_vk_down[0x01] = curr_x ? 1u : 0u; /* VK_LBUTTON */
+        g_vk_down[0x01] = curr_x ? 1u : 0u;
         if (curr_x) g_mouse_mk |= 0x0001u; else g_mouse_mk &= ~0x0001u;
         uint32_t msg = curr_x ? 0x0201u : 0x0202u;
         if (curr_x && g_last_lclick_ms > 0 && (now - g_last_lclick_ms) < 320u) {
-            msg = 0x0203u; /* WM_LBUTTONDBLCLK */
+            msg = 0x0203u;
             g_last_lclick_ms = 0;
         } else if (curr_x) {
             g_last_lclick_ms = now;
@@ -462,11 +499,11 @@ void hal_poll_input(HalInput *out) {
         recomp_post_win32_msg(0, msg, g_mouse_mk, lp);
     }
 
-    /* Circle -> Right Mouse Button (Smart Move / Attack / Gather) */
+    /* Circle -> Right Mouse Button */
     int prev_o = (g_prev_buttons & ORBIS_PAD_BUTTON_CIRCLE) != 0;
     int curr_o = (b & ORBIS_PAD_BUTTON_CIRCLE) != 0;
     if (curr_o != prev_o) {
-        g_vk_down[0x02] = curr_o ? 1u : 0u; /* VK_RBUTTON */
+        g_vk_down[0x02] = curr_o ? 1u : 0u;
         if (curr_o) g_mouse_mk |= 0x0002u; else g_mouse_mk &= ~0x0002u;
         recomp_post_win32_msg(0, curr_o ? 0x0204u : 0x0205u, g_mouse_mk, lp);
     }
@@ -481,23 +518,23 @@ void hal_poll_input(HalInput *out) {
         if ((b & ORBIS_PAD_BUTTON_RIGHT) || rx >  45) dir_mask |= 4u;
         if ((b & ORBIS_PAD_BUTTON_DOWN)  || ry >  45) dir_mask |= 8u;
     }
-    edge_vk_char(g_prev_dir_mask, dir_mask, 1u, 0x25u, 0); /* VK_LEFT */
-    edge_vk_char(g_prev_dir_mask, dir_mask, 2u, 0x26u, 0); /* VK_UP */
-    edge_vk_char(g_prev_dir_mask, dir_mask, 4u, 0x27u, 0); /* VK_RIGHT */
-    edge_vk_char(g_prev_dir_mask, dir_mask, 8u, 0x28u, 0); /* VK_DOWN */
+    edge_vk_char(g_prev_dir_mask, dir_mask, 1u, 0x25u, 0);
+    edge_vk_char(g_prev_dir_mask, dir_mask, 2u, 0x26u, 0);
+    edge_vk_char(g_prev_dir_mask, dir_mask, 4u, 0x27u, 0);
+    edge_vk_char(g_prev_dir_mask, dir_mask, 8u, 0x28u, 0);
     g_prev_dir_mask = dir_mask;
 
     /* RTS Hotkeys */
-    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_SQUARE,    'A',  'a');  /* Attack-Move */
-    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_TRIANGLE,  'S',  's');  /* Stop / SCV */
-    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_OPTIONS,   0x1B, 0x1B); /* ESC: Menu / Skip */
-    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_TOUCH_PAD, 0x0D, 0x0D); /* ENTER: Confirm */
+    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_SQUARE,    'A',  'a');
+    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_TRIANGLE,  'S',  's');
+    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_OPTIONS,   0x1B, 0x1B);
+    edge_vk_char(g_prev_buttons, b, ORBIS_PAD_BUTTON_TOUCH_PAD, 0x0D, 0x0D);
 
-    /* L1 / R1 -> Control Groups 1 & 2 (hold L2 to bind with Ctrl+1 / Ctrl+2) */
+    /* L1 / R1 -> Control Groups 1 & 2 (hold L2 to bind) */
     int prev_l1 = (g_prev_buttons & ORBIS_PAD_BUTTON_L1) != 0;
     int curr_l1 = (b & ORBIS_PAD_BUTTON_L1) != 0;
     if (curr_l1 != prev_l1) {
-        if (curr_l1 && l2_held) push_win32_key(0x11u, 1); /* VK_CONTROL */
+        if (curr_l1 && l2_held) push_win32_key(0x11u, 1);
         push_win32_key('1', curr_l1);
         if (curr_l1) recomp_post_win32_msg(0, 0x0102u, '1', 1u);
         if (!curr_l1 && g_vk_down[0x11]) push_win32_key(0x11u, 0);
@@ -505,7 +542,7 @@ void hal_poll_input(HalInput *out) {
     int prev_r1 = (g_prev_buttons & ORBIS_PAD_BUTTON_R1) != 0;
     int curr_r1 = (b & ORBIS_PAD_BUTTON_R1) != 0;
     if (curr_r1 != prev_r1) {
-        if (curr_r1 && l2_held) push_win32_key(0x11u, 1); /* VK_CONTROL */
+        if (curr_r1 && l2_held) push_win32_key(0x11u, 1);
         push_win32_key('2', curr_r1);
         if (curr_r1) recomp_post_win32_msg(0, 0x0102u, '2', 1u);
         if (!curr_r1 && g_vk_down[0x11]) push_win32_key(0x11u, 0);
@@ -515,346 +552,134 @@ void hal_poll_input(HalInput *out) {
 }
 
 /* --------------------------------------------------------------------------
- * Textures
+ * Textures & 2D Rendering (fast CPU buffer -> 1080p sceVideoOut)
  * -------------------------------------------------------------------------- */
-uint32_t hal_alloc_texture_id(void) {
-    for (uint32_t i = 1; i < MAX_HAL_TEXTURES; ++i) {
-        if (!g_tex[i].used) {
-            memset(&g_tex[i], 0, sizeof(g_tex[i]));
-            g_tex[i].used = 1;
-            return i;
-        }
-    }
-    return 0;
-}
-
-void hal_free_texture_id(uint32_t tex_id) {
-    if (tex_id == 0 || tex_id >= MAX_HAL_TEXTURES) return;
-    if (g_tex[tex_id].uploaded && g_tex[tex_id].gpu_mat > 0 && g_deferred_free_count < MAX_HAL_TEXTURES) {
-        g_deferred_free[g_deferred_free_count++] = g_tex[tex_id].gpu_mat;
-    }
-    memset(&g_tex[tex_id], 0, sizeof(g_tex[tex_id]));
-}
+uint32_t hal_alloc_texture_id(void) { return g_next_tex_id++; }
+void hal_free_texture_id(uint32_t tex_id) { (void)tex_id; }
 
 void hal_upload_texture(uint32_t tex_id, int width, int height, const uint8_t *rgba8) {
-    if (!g_gpu || tex_id == 0 || tex_id >= MAX_HAL_TEXTURES || width <= 0 || height <= 0 || !rgba8) return;
-    Ps4TexSlot *t = &g_tex[tex_id];
-    if (t->uploaded && t->w == width && t->h == height && t->gpu_mat > 0) {
-        scene_gpu_update_texture(g_gpu, t->gpu_mat, rgba8);
-        return;
+    (void)tex_id;
+    if (!rgba8 || width <= 0 || height <= 0) return;
+    if (width != g_fb_w || height != g_fb_h || !g_fb) {
+        uint32_t *nb = (uint32_t *)realloc(g_fb, (size_t)width * (size_t)height * 4u);
+        if (!nb) return;
+        g_fb = nb;
+        g_fb_w = width;
+        g_fb_h = height;
+        rebuild_scale_luts(width, height);
     }
-    if (t->uploaded && t->gpu_mat > 0 && g_deferred_free_count < MAX_HAL_TEXTURES) {
-        g_deferred_free[g_deferred_free_count++] = t->gpu_mat;
-        t->uploaded = 0;
-        t->gpu_mat = 0;
+    /* Convert RGBA8888 -> 0xFFRRGGBB (B8G8R8A8_SRGB little-endian) */
+    const size_t n = (size_t)width * (size_t)height;
+    const uint32_t *src = (const uint32_t *)rgba8;
+    uint32_t *dst = g_fb;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t p = src[i]; /* 0xAABBGGRR in LE */
+        uint32_t r = p & 0xFFu;
+        uint32_t g = (p >> 8) & 0xFFu;
+        uint32_t b = (p >> 16) & 0xFFu;
+        dst[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
     }
-    SceneTexture st = { (unsigned)width, (unsigned)height, rgba8, 0 };
-    unsigned mat = 0;
-    if (scene_gpu_add_textures(g_gpu, &st, 1, &mat) == 0) {
-        t->uploaded = 1;
-        t->gpu_mat = mat;
-        t->w = width;
-        t->h = height;
-    }
+    g_fb_dirty = 1;
 }
 
-/* --------------------------------------------------------------------------
- * Rendering
- * -------------------------------------------------------------------------- */
-void hal_clear(uint32_t flags, uint32_t argb, float z) {
-    (void)flags; (void)argb; (void)z;
-}
-
-void hal_set_viewport(int x, int y, int w, int h) {
-    (void)x; (void)y;
-    if (w > 0 && h > 0) {
-        g_width = w;
-        g_height = h;
-    }
-}
-
-void hal_set_texture(int stage, uint32_t tex_id) {
-    if (stage < 0 || stage >= 2) return;
-    g_bound_tex[stage] = tex_id;
-}
-
-void hal_set_render_state(uint32_t state, uint32_t value) {
-    switch (state) {
-        case 7:  g_z_enable = (value != 0); break;
-        case 14: g_z_write = (value != 0); break;
-        case 15: g_alpha_test = (value != 0); break;
-        case 19: g_src_blend = value; break;
-        case 20: g_dst_blend = value; break;
-        case 24: g_alpha_ref = value & 0xFFu; break;
-        case 27: g_alpha_blend = (value != 0); break;
-        case 41: g_colorkey_enable = (value != 0); break;
-        default: break;
-    }
-}
-
-void hal_set_texture_stage_state(int stage, uint32_t type, uint32_t value) {
-    (void)stage; (void)type; (void)value;
-}
-
-static SceneVertex to_scene_vertex(const HalVertex *v) {
-    SceneVertex sv;
-    float w = (v->rhw > 1e-6f && v->rhw < 1e6f) ? (1.0f / v->rhw) : 1.0f;
-    float nx = (v->x / (float)g_width) * 2.0f - 1.0f;
-    if (g_ovl_aspect_43) nx *= 0.75f;
-    float ny = (v->y / (float)g_height) * 2.0f - 1.0f;
-    float nz = v->z;
-    if (nz < 0.0f) nz = 0.0f;
-    if (nz > 1.0f) nz = 1.0f;
-
-    sv.position[0] = nx * w;
-    sv.position[1] = ny * w;
-    sv.position[2] = nz * w;
-    sv.position[3] = w;
-    sv.uv[0] = v->u;
-    sv.uv[1] = v->v;
-
-    float a = g_alpha_blend ? (((v->diffuse >> 24) & 0xFFu) / 255.0f) : 1.0f;
-    float r = ((v->diffuse >> 16) & 0xFFu) / 255.0f;
-    float g = ((v->diffuse >> 8) & 0xFFu) / 255.0f;
-    float b = (v->diffuse & 0xFFu) / 255.0f;
-    if (g_alpha_blend && g_dst_blend == 2u) { /* additive: premultiply by alpha */
-        r *= a; g *= a; b *= a;
-    }
-    sv.color[0] = r;
-    sv.color[1] = g;
-    sv.color[2] = b;
-    /* flags passed via offset: x = vertex alpha, y = alpha-test threshold (-1.0 = disabled) */
-    float thresh = -1.0f;
-    if (g_alpha_test || g_colorkey_enable) {
-        thresh = g_alpha_test ? ((float)g_alpha_ref / 255.0f) : 0.01f;
-        if (thresh < 0.01f) thresh = 0.01f;
-    }
-    sv.offset[0] = a;
-    sv.offset[1] = thresh;
-    sv.offset[2] = 0.0f;
-    return sv;
-}
-
-static int reserve_list(DrawList *dl, size_t add_v) {
-    if (dl->vcount + add_v > dl->vcap) {
-        size_t nc = dl->vcap ? dl->vcap * 2u : 16384u;
-        while (nc < dl->vcount + add_v) nc *= 2u;
-        SceneVertex *nv = (SceneVertex *)realloc(dl->verts, nc * sizeof(*nv));
-        if (!nv) return -1;
-        dl->verts = nv;
-        dl->vcap = nc;
-    }
-    if (dl->bcount + 1u > dl->bcap) {
-        size_t nc = dl->bcap ? dl->bcap * 2u : 1024u;
-        SceneBatch *nb = (SceneBatch *)realloc(dl->batches, nc * sizeof(*nb));
-        if (!nb) return -1;
-        dl->batches = nb;
-        dl->bcap = nc;
-    }
-    return 0;
-}
-
-static void push_tri(DrawList *dl, const HalVertex *a, const HalVertex *b, const HalVertex *c) {
-    dl->verts[dl->vcount++] = to_scene_vertex(a);
-    dl->verts[dl->vcount++] = to_scene_vertex(b);
-    dl->verts[dl->vcount++] = to_scene_vertex(c);
-}
-
+void hal_clear(uint32_t flags, uint32_t argb, float z) { (void)flags; (void)argb; (void)z; }
+void hal_set_viewport(int x, int y, int w, int h) { (void)x; (void)y; if (w > 0 && h > 0) { g_width = w; g_height = h; } }
+void hal_set_texture(int stage, uint32_t tex_id) { (void)stage; (void)tex_id; }
+void hal_set_render_state(uint32_t state, uint32_t value) { (void)state; (void)value; }
+void hal_set_texture_stage_state(int stage, uint32_t type, uint32_t value) { (void)stage; (void)type; (void)value; }
 void hal_draw_tlverts(uint32_t prim_type, const HalVertex *verts, uint32_t vcount,
                       const uint16_t *indices, uint32_t icount) {
-    if (!g_gpu || !verts || vcount < 3) return;
-    uint32_t n = (indices && icount > 0) ? icount : vcount;
-    size_t max_tris = 0;
-    if (prim_type == 4u) max_tris = n / 3u;
-    else if (prim_type == 5u || prim_type == 6u) max_tris = (n >= 3u) ? (n - 2u) : 0u;
-    else return;
-    if (max_tris == 0) return;
-
-    DrawList *dl = &g_world;
-    if (reserve_list(dl, max_tris * 3u) != 0) return;
-
-    unsigned mat = 0;
-    uint32_t tid = g_bound_tex[0];
-    if (tid > 0 && tid < MAX_HAL_TEXTURES && g_tex[tid].uploaded) {
-        mat = g_tex[tid].gpu_mat;
-    }
-    unsigned blend = 0;
-    if (!g_z_enable) {
-        if (!g_alpha_blend) blend = 4u;            /* Overlay Opaque */
-        else if (g_dst_blend == 2u) blend = 6u;    /* Overlay Additive */
-        else blend = 5u;                           /* Overlay Alpha-blend */
-    } else {
-        if (!g_alpha_blend) blend = 0u;            /* Opaque */
-        else if (g_dst_blend == 2u) blend = 2u;    /* Additive */
-        else if (g_src_blend == 9u && g_dst_blend == 1u) blend = 3u; /* Multiplicative */
-        else blend = 1u;                           /* Alpha-blend */
-    }
-
-    size_t first = dl->vcount;
-    if (prim_type == 4u) {
-        for (uint32_t i = 0; i + 2u < n; i += 3u) {
-            uint32_t i0 = indices ? indices[i + 0u] : (i + 0u);
-            uint32_t i1 = indices ? indices[i + 1u] : (i + 1u);
-            uint32_t i2 = indices ? indices[i + 2u] : (i + 2u);
-            if (i0 < vcount && i1 < vcount && i2 < vcount) {
-                push_tri(dl, &verts[i0], &verts[i1], &verts[i2]);
-            }
-        }
-    } else if (prim_type == 5u) {
-        for (uint32_t i = 0; i + 2u < n; ++i) {
-            uint32_t i0 = indices ? indices[i + 0u] : (i + 0u);
-            uint32_t i1 = indices ? indices[i + 1u] : (i + 1u);
-            uint32_t i2 = indices ? indices[i + 2u] : (i + 2u);
-            if (i0 < vcount && i1 < vcount && i2 < vcount) {
-                if (i & 1u) push_tri(dl, &verts[i1], &verts[i0], &verts[i2]);
-                else        push_tri(dl, &verts[i0], &verts[i1], &verts[i2]);
-            }
-        }
-    } else if (prim_type == 6u) {
-        uint32_t i0 = indices ? indices[0] : 0u;
-        for (uint32_t i = 1u; i + 1u < n; ++i) {
-            uint32_t i1 = indices ? indices[i] : i;
-            uint32_t i2 = indices ? indices[i + 1u] : (i + 1u);
-            if (i0 < vcount && i1 < vcount && i2 < vcount) {
-                push_tri(dl, &verts[i0], &verts[i1], &verts[i2]);
-            }
-        }
-    }
-
-    size_t added = dl->vcount - first;
-    if (added == 0) return;
-
-    /* Coalesce with previous batch if same texture & blend */
-    if (dl->bcount > 0) {
-        SceneBatch *prev = &dl->batches[dl->bcount - 1u];
-        if (prev->texture == mat && prev->blend == blend && prev->first + prev->count == first) {
-            prev->count += (unsigned)added;
-            return;
-        }
-    }
-    dl->batches[dl->bcount++] = (SceneBatch){ (unsigned)first, (unsigned)added, mat, blend };
+    (void)prim_type; (void)verts; (void)vcount; (void)indices; (void)icount;
 }
+void hal_draw_backbuffer_2d(uint32_t tex_id) { (void)tex_id; }
 
-void hal_draw_backbuffer_2d(uint32_t tex_id) {
-    if (!g_gpu || g_world.vcount > 0 || g_overlay.vcount > 0) return;
-    if (tex_id == 0 || tex_id >= MAX_HAL_TEXTURES || !g_tex[tex_id].uploaded) return;
-    HalVertex q[4] = {
-        { 0.0f,           0.0f,            0.5f, 1.0f, 0xFFFFFFFFu, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f },
-        { (float)g_width, 0.0f,            0.5f, 1.0f, 0xFFFFFFFFu, 0xFFFFFFFFu, 1.0f, 0.0f, 0.0f, 0.0f },
-        { (float)g_width, (float)g_height, 0.5f, 1.0f, 0xFFFFFFFFu, 0xFFFFFFFFu, 1.0f, 1.0f, 0.0f, 0.0f },
-        { 0.0f,           (float)g_height, 0.5f, 1.0f, 0xFFFFFFFFu, 0xFFFFFFFFu, 0.0f, 1.0f, 0.0f, 0.0f },
-    };
-    int old_z = g_z_enable;
-    uint32_t old_t = g_bound_tex[0];
-    g_z_enable = 0;
-    g_bound_tex[0] = tex_id;
-    hal_draw_tlverts(6u, q, 4, NULL, 0);
-    g_z_enable = old_z;
-    g_bound_tex[0] = old_t;
-}
+static void ovl_draw_rect_1080p(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+    if (!g_cur_scanout) return;
+    int px0 = (int)((x0 * 0.5f + 0.5f) * (float)VO_WIDTH);
+    int py0 = (int)((y0 * 0.5f + 0.5f) * (float)VO_HEIGHT);
+    int px1 = (int)((x1 * 0.5f + 0.5f) * (float)VO_WIDTH);
+    int py1 = (int)((y1 * 0.5f + 0.5f) * (float)VO_HEIGHT);
+    if (px0 < 0) px0 = 0; if (px1 > VO_WIDTH) px1 = VO_WIDTH;
+    if (py0 < 0) py0 = 0; if (py1 > VO_HEIGHT) py1 = VO_HEIGHT;
+    if (px0 >= px1 || py0 >= py1) return;
 
-static void ovl_push_rect(float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
-    DrawList *dl = &g_overlay;
-    if (reserve_list(dl, 6u) != 0) return;
-    size_t first = dl->vcount;
-    SceneVertex v[4];
-    float xs[4] = { x0, x1, x1, x0 };
-    float ys[4] = { y0, y0, y1, y1 };
-    for (int i = 0; i < 4; ++i) {
-        v[i].position[0] = xs[i];
-        v[i].position[1] = ys[i];
-        v[i].position[2] = 0.0f;
-        v[i].position[3] = 1.0f;
-        v[i].uv[0] = 0.0f;
-        v[i].uv[1] = 0.0f;
-        v[i].color[0] = r;
-        v[i].color[1] = g;
-        v[i].color[2] = b;
-        v[i].offset[0] = a;
-        v[i].offset[1] = -1.0f;
-        v[i].offset[2] = 0.0f;
+    uint32_t cr = (uint32_t)(r * 255.0f); if (cr > 255u) cr = 255u;
+    uint32_t cg = (uint32_t)(g * 255.0f); if (cg > 255u) cg = 255u;
+    uint32_t cb = (uint32_t)(b * 255.0f); if (cb > 255u) cb = 255u;
+    uint32_t col = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+    (void)a;
+    for (int y = py0; y < py1; ++y) {
+        uint32_t *row = g_cur_scanout + (size_t)y * VO_WIDTH;
+        for (int x = px0; x < px1; ++x) row[x] = col;
     }
-    dl->verts[dl->vcount++] = v[0];
-    dl->verts[dl->vcount++] = v[1];
-    dl->verts[dl->vcount++] = v[2];
-    dl->verts[dl->vcount++] = v[0];
-    dl->verts[dl->vcount++] = v[2];
-    dl->verts[dl->vcount++] = v[3];
-
-    if (dl->bcount > 0) {
-        SceneBatch *prev = &dl->batches[dl->bcount - 1u];
-        if (prev->texture == 0u && prev->blend == 5u && prev->first + prev->count == first) {
-            prev->count += 6u;
-            return;
-        }
-    }
-    dl->batches[dl->bcount++] = (SceneBatch){ (unsigned)first, 6u, 0u, 5u };
 }
 
 int hal_present(void) {
-    if (!g_gpu) return 0;
+    if (g_vo_handle < 0 || !g_fb) return 0;
 
-    /* StarCraft calls IDirectDrawSurface::Unlock() multiple times per game tick.
-     * Throttle PS4 VSync presents to ~60Hz so dirty-rect unlocks don't stall! */
+    /* Throttle to ~60 Hz so dirty-rect Unlock() bursts never stall on VSync */
     uint32_t now = hal_get_time_ms();
-    if (g_frame_count > 0 && (now - g_last_present_ms) < 14u) {
-        g_world.vcount = 0;
-        g_world.bcount = 0;
-        g_overlay.vcount = 0;
-        g_overlay.bcount = 0;
+    if (g_frame_count > 0 && (now - g_last_present_ms) < 15u) {
         return 0;
     }
     g_last_present_ms = now;
-
     g_frame_count++;
     if (g_frame_count == 1) {
         extern void ps4_trace(const char *msg);
-        ps4_trace("[8] first hal_present() submitting frame");
+        ps4_trace("[8] first hal_present() submitting 1080p VideoOut frame");
     }
 
-    ovl_render_menu(ovl_push_rect);
-
-    size_t total_v = g_world.vcount + g_overlay.vcount;
-    size_t total_b = g_world.bcount + g_overlay.bcount;
-    if (total_v > g_submit_vcap) {
-        g_submit_vcap = total_v + 4096u;
-        g_submit_verts = (SceneVertex *)realloc(g_submit_verts, g_submit_vcap * sizeof(SceneVertex));
-    }
-    if (total_b > g_submit_bcap) {
-        g_submit_bcap = total_b + 256u;
-        g_submit_batches = (SceneBatch *)realloc(g_submit_batches, g_submit_bcap * sizeof(SceneBatch));
-    }
-
-    if (total_v > 0 && g_submit_verts && g_submit_batches) {
-        if (g_world.vcount > 0) {
-            memcpy(g_submit_verts, g_world.verts, g_world.vcount * sizeof(SceneVertex));
-            memcpy(g_submit_batches, g_world.batches, g_world.bcount * sizeof(SceneBatch));
+    int idx = (int)(g_vo_flips % VO_BUFFERS);
+    if (g_vo_flips >= VO_BUFFERS) {
+        OrbisVideoOutFlipStatus status;
+        for (;;) {
+            if (sceVideoOutGetFlipStatus(g_vo_handle, &status) < 0) break;
+            if (status.flipArg >= g_vo_flips - VO_BUFFERS + 2) break;
+            OrbisKernelEvent ev;
+            OrbisKernelUseconds timeout = 100000;
+            int n = 0;
+            if (sceKernelWaitEqueue(g_vo_queue, &ev, 1, &n, &timeout) < 0) break;
         }
-        if (g_overlay.vcount > 0) {
-            memcpy(g_submit_verts + g_world.vcount, g_overlay.verts, g_overlay.vcount * sizeof(SceneVertex));
-            for (size_t i = 0; i < g_overlay.bcount; ++i) {
-                SceneBatch b = g_overlay.batches[i];
-                b.first += (unsigned)g_world.vcount;
-                g_submit_batches[g_world.bcount + i] = b;
+    }
+
+    uint32_t *dst_base = g_vo_scanout[idx];
+    if (g_vo_last_aspect != g_ovl_aspect_43) {
+        for (int i = 0; i < VO_BUFFERS; ++i) {
+            memset(g_vo_scanout[i], 0, (size_t)VO_WIDTH * VO_HEIGHT * 4u);
+        }
+        g_vo_last_aspect = g_ovl_aspect_43;
+    }
+
+    const int sw = g_fb_w;
+    if (g_ovl_aspect_43) {
+        /* Crisp 4:3 pillarbox: 1440x1080 centered at x=240..1680 */
+        for (int y = 0; y < VO_HEIGHT; ++y) {
+            const uint32_t *srow = g_fb + (size_t)g_lut_y[y] * (size_t)sw;
+            uint32_t *drow = dst_base + (size_t)y * VO_WIDTH + 240;
+            for (int x = 0; x < 1440; ++x) {
+                drow[x] = srow[g_lut_x43[x]];
             }
         }
-        scene_gpu_draw(g_gpu, g_submit_verts, total_v, g_submit_batches, total_b, g_world.bcount);
     } else {
-        /* Empty frame: still present a cleared swapchain image */
-        SceneVertex dummy = { {0, 0, 0, 1}, {0, 0}, {0, 0, 0}, {0, 100, 0} };
-        scene_gpu_draw(g_gpu, &dummy, 0, NULL, 0, 0);
+        /* 16:9 widescreen: 1920x1080 */
+        for (int y = 0; y < VO_HEIGHT; ++y) {
+            const uint32_t *srow = g_fb + (size_t)g_lut_y[y] * (size_t)sw;
+            uint32_t *drow = dst_base + (size_t)y * VO_WIDTH;
+            for (int x = 0; x < VO_WIDTH; ++x) {
+                drow[x] = srow[g_lut_x169[x]];
+            }
+        }
     }
 
-    /* Release any textures freed during the completed frame */
-    for (size_t i = 0; i < g_deferred_free_count; ++i) {
-        scene_gpu_release_textures(g_gpu, g_deferred_free[i], 1);
+    if (g_ovl_open || g_ovl_kbd_open) {
+        g_cur_scanout = dst_base;
+        ovl_render_menu(ovl_draw_rect_1080p);
+        g_cur_scanout = NULL;
     }
-    g_deferred_free_count = 0;
 
-    g_world.vcount = 0;
-    g_world.bcount = 0;
-    g_overlay.vcount = 0;
-    g_overlay.bcount = 0;
+    sceVideoOutSubmitFlip(g_vo_handle, idx, ORBIS_VIDEO_OUT_FLIP_VSYNC, g_vo_flips + 1);
+    g_vo_flips++;
+    g_fb_dirty = 0;
 
     hal_poll_input(NULL);
     if (g_max_frames > 0 && g_frame_count >= g_max_frames) return 1;

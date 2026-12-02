@@ -7,6 +7,7 @@
 #include <unistd.h>
 #ifdef __PS4__
 #include <fcntl.h>
+#include <orbis/libkernel.h>
 static int g_ps4_debug_log = 0;
 void ps4_trace(const char *msg) {
     if (!g_ps4_debug_log) return;
@@ -25,7 +26,7 @@ uint32_t g_recomp_mem_size = 0;
 extern void recomp_set_game_root(const char *root);
 
 #ifdef __PS4__
-#define RECOMP_ARENA_SIZE (512u * 1024u * 1024u) /* 512 MB demand-paged flexible memory */
+#define RECOMP_ARENA_SIZE (256u * 1024u * 1024u) /* 256 MB fits PS4 OpenOrbis libc heap */
 #else
 #define RECOMP_ARENA_SIZE (768u * 1024u * 1024u) /* 768 MB */
 #endif
@@ -38,7 +39,14 @@ extern void recomp_set_game_root(const char *root);
 int main(int argc, char **argv) {
 #ifdef __PS4__
     FILE *df = fopen("/data/starcraft/debug.flag", "rb");
-    if (df) { fclose(df); g_ps4_debug_log = 1; unlink("/data/starcraft/recomp.log"); }
+    if (df) {
+        fclose(df);
+        g_ps4_debug_log = 1;
+        unlink("/data/starcraft/recomp.log");
+        if (freopen("/data/starcraft/stderr.log", "w", stderr)) {
+            setvbuf(stderr, NULL, _IONBF, 0);
+        }
+    }
     ps4_trace("[1] main() entered");
     const char *root_dir = "/app0/app";
     FILE *probe = fopen("/app0/app/StarCraft.exe", "rb");
@@ -77,12 +85,33 @@ int main(int argc, char **argv) {
     RecompCpu cpu;
     memset(&cpu, 0, sizeof(cpu));
     cpu.mem_size = RECOMP_ARENA_SIZE;
+#ifdef __PS4__
+    ps4_trace("[2] allocating arena");
+    off_t dm_off = 0;
+    void *dm_base = NULL;
+    size_t want = 512u * 1024u * 1024u;
+    if (sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), want, 0x200000u, 3, &dm_off) == 0 &&
+        sceKernelMapDirectMemory(&dm_base, want, 0x3, 0, dm_off, 0x200000u) == 0 && dm_base) {
+        memset(dm_base, 0, want);
+        cpu.mem = (uint8_t *)dm_base;
+        cpu.mem_size = (uint32_t)want;
+        ps4_trace("[2] arena OK: 512 MB via DirectMemory");
+    } else {
+        cpu.mem_size = 256u * 1024u * 1024u;
+        cpu.mem = (uint8_t *)calloc(1, cpu.mem_size);
+        ps4_trace(cpu.mem ? "[2] arena OK: 256 MB via calloc" : "[2-ERR] arena FAILED");
+    }
+#else
     cpu.mem = (uint8_t *)calloc(1, cpu.mem_size);
+#endif
     if (!cpu.mem) {
         fprintf(stderr, "[recomp] Failed to allocate %u-byte arena\n", cpu.mem_size);
         hal_shutdown();
         return 1;
     }
+#ifdef __PS4__
+    ps4_trace("[3] loading PE modules");
+#endif
     g_recomp_mem = cpu.mem;
     g_recomp_mem_size = cpu.mem_size;
 
@@ -119,6 +148,9 @@ int main(int argc, char **argv) {
     }
 
     /* Call storm.dll DllMain(hinstDLL, DLL_PROCESS_ATTACH=1, lpvReserved=1 for static import!) */
+#ifdef __PS4__
+    ps4_trace("[4] calling storm.dll DllMain");
+#endif
     fprintf(stderr, "[recomp] Calling storm.dll DllMain @ 0x%08x...\n", storm_entry);
     push32(&cpu, 1u);
     push32(&cpu, 1u);
@@ -128,6 +160,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[recomp] storm.dll DllMain returned eax=0x%08x halted=%d\n", cpu.eax, cpu.halted);
 
     if (!cpu.halted && smack_entry) {
+#ifdef __PS4__
+        ps4_trace("[5] calling smackw32.dll DllMain");
+#endif
         fprintf(stderr, "[recomp] Calling smackw32.dll DllMain @ 0x%08x...\n", smack_entry);
         push32(&cpu, 1u);
         push32(&cpu, 1u);
@@ -138,6 +173,9 @@ int main(int argc, char **argv) {
     }
 
     if (!cpu.halted && snp_entry) {
+#ifdef __PS4__
+        ps4_trace("[6] calling standard.snp DllMain");
+#endif
         fprintf(stderr, "[recomp] Calling standard.snp DllMain @ 0x%08x...\n", snp_entry);
         push32(&cpu, 1u);
         push32(&cpu, 1u);
@@ -148,6 +186,9 @@ int main(int argc, char **argv) {
     }
 
     if (!cpu.halted) {
+#ifdef __PS4__
+        ps4_trace("[7] entering StarCraft.exe");
+#endif
         push32(&cpu, RECOMP_RETURN_SENTINEL);
         fprintf(stderr, "[recomp] Entering StarCraft.exe @ 0x%08x...\n", entry);
         recomp_call(&cpu, entry);
@@ -155,12 +196,19 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "[recomp] Stopped: halted=%d exit_code=%u calls=%llu eax=0x%08x esp=0x%08x\n",
             cpu.halted, cpu.exit_code, (unsigned long long)cpu.call_count, cpu.eax, cpu.esp);
+#ifdef __PS4__
+    {
+        char stop_msg[192];
+        snprintf(stop_msg, sizeof(stop_msg), "[STOP] halted=%d exit=%u calls=%llu eax=0x%08x esp=0x%08x heap=0x%08x",
+                 cpu.halted, cpu.exit_code, (unsigned long long)cpu.call_count, cpu.eax, cpu.esp, cpu.heap_cursor);
+        ps4_trace(stop_msg);
+    }
+#endif
     { extern void recomp_dump_call_ring(void); recomp_dump_call_ring(); }
 
     hal_shutdown();
 #ifdef __PS4__
     for (;;) {
-        extern unsigned int sceKernelUsleep(unsigned int usec);
         sceKernelUsleep(100000u);
     }
 #endif

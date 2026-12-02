@@ -141,6 +141,8 @@ typedef struct OpenFile {
 } OpenFile;
 static OpenFile g_files[MAX_OPEN_FILES];
 static pthread_mutex_t g_files_mtx = PTHREAD_MUTEX_INITIALIZER;
+void recomp_files_lock(void) { pthread_mutex_lock(&g_files_mtx); }
+void recomp_files_unlock(void) { pthread_mutex_unlock(&g_files_mtx); }
 
 static uint32_t alloc_file_handle(FILE *fp) {
     pthread_mutex_lock(&g_files_mtx);
@@ -713,8 +715,10 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
             return;
         }
         int whence = (method == 1) ? SEEK_CUR : (method == 2 ? SEEK_END : SEEK_SET);
+        pthread_mutex_lock(&g_files_mtx);
         fseek(of->fp, dist, whence);
         long pos = ftell(of->fp);
+        pthread_mutex_unlock(&g_files_mtx);
         stdcall_ret(cpu, 4, (uint32_t)pos);
         return;
     }
@@ -832,10 +836,16 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
         uint32_t loaded_base = recomp_find_module_base(dname);
         if (loaded_base != 0) {
             fprintf(stderr, "[win32] LoadLibraryA(\"%s\") -> loaded PE 0x%08x\n", dname, loaded_base);
+#ifdef __PS4__
+            { extern void ps4_trace(const char *msg); char m[160]; snprintf(m, sizeof(m), "[LoadLib] %s -> 0x%08x", dname, loaded_base); ps4_trace(m); }
+#endif
             stdcall_ret(cpu, 1, loaded_base);
             return;
         }
         fprintf(stderr, "[win32] LoadLibraryA(\"%s\")\n", dname);
+#ifdef __PS4__
+        { extern void ps4_trace(const char *msg); char m[160]; snprintf(m, sizeof(m), "[LoadLib] %s (stub)", dname); ps4_trace(m); }
+#endif
         if (g_dll_count < MAX_DLL_HANDLES) {
             uint32_t id = g_dll_count++;
             snprintf(g_dll_names[id], sizeof(g_dll_names[id]), "%s", dname);
@@ -954,6 +964,14 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     }
     if (strcmp(name, "ExitProcess") == 0) {
         fprintf(stderr, "[win32] ExitProcess(%u)\n", arg32(cpu, 0));
+#ifdef __PS4__
+        {
+            extern void ps4_trace(const char *msg);
+            char m[96];
+            snprintf(m, sizeof(m), "[win32] ExitProcess(%u)", arg32(cpu, 0));
+            ps4_trace(m);
+        }
+#endif
         cpu->halted = 1; cpu->exit_code = arg32(cpu, 0);
         stdcall_ret(cpu, 1, 0);
         return;
@@ -1173,9 +1191,17 @@ void recomp_win32_dispatch(RecompCpu *cpu, uint32_t idx) {
     if (strcmp(name, "DefWindowProcA") == 0) { stdcall_ret(cpu, 4, 0); return; }
     if (strcmp(name, "MessageBoxA") == 0) {
         uint32_t text = arg32(cpu, 1), cap = arg32(cpu, 2), utype = arg32(cpu, 3);
-        fprintf(stderr, "[win32] MessageBoxA(\"%s\", \"%s\")\n",
-                cap ? (const char *)(cpu->mem + cap) : "",
-                text ? (const char *)(cpu->mem + text) : "");
+        const char *cs = cap ? (const char *)(cpu->mem + cap) : "";
+        const char *ts = text ? (const char *)(cpu->mem + text) : "";
+        fprintf(stderr, "[win32] MessageBoxA(\"%s\", \"%s\")\n", cs, ts);
+#ifdef __PS4__
+        {
+            extern void ps4_trace(const char *msg);
+            char mb[256];
+            snprintf(mb, sizeof(mb), "[MessageBoxA] \"%s\": \"%s\"", cs, ts);
+            ps4_trace(mb);
+        }
+#endif
         stdcall_ret(cpu, 4, ((utype & 0xFu) == 4u) ? 7u : 1u); /* IDNO for MB_YESNO */
         return;
     }

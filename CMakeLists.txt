@@ -17,34 +17,9 @@ set(RECOMP_COMMON_SOURCES
 )
 
 if(CMAKE_CROSSCOMPILING)
-    find_program(GLSLANG glslangValidator REQUIRED)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-    set(PS4_STACK "/run/media/nichlas/Kingston1TB/ScummVM-PS4/.tools/opengnm-stack"
-        CACHE PATH "Existing local OpenGNM/Vulkan stack")
-
-    set(PS4_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/hal/shaders")
-    add_custom_command(
-        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/scene_shaders.h"
-        COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-scene-shaders.py"
-                "${GLSLANG}"
-                "${PS4_SHADER_DIR}"
-                "${CMAKE_CURRENT_BINARY_DIR}/scene_shaders.h"
-        DEPENDS
-            "${PS4_SHADER_DIR}/scene.vert"
-            "${PS4_SHADER_DIR}/scene.frag"
-            "${PS4_SHADER_DIR}/background.frag"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-scene-shaders.py"
-        VERBATIM
-    )
-
     add_executable(starcraft_recomp
         ${RECOMP_COMMON_SOURCES}
         hal/hal_ps4_vk.c
-        hal/ps4_gpu.c
-        hal/present.c
-        "${CMAKE_CURRENT_BINARY_DIR}/scene_shaders.h"
     )
 
     target_include_directories(starcraft_recomp PRIVATE
@@ -52,12 +27,10 @@ if(CMAKE_CROSSCOMPILING)
         "${CMAKE_CURRENT_SOURCE_DIR}/hal"
         "${CMAKE_CURRENT_SOURCE_DIR}/generated"
         "${CMAKE_CURRENT_BINARY_DIR}"
-        "${PS4_STACK}/Vulkan-Headers/include"
-        "${PS4_STACK}/opengnm/include"
     )
 
     target_compile_options(starcraft_recomp PRIVATE
-        -O1
+        -O2
         -Wno-unused-label
         -Wno-unused-variable
         -Wno-unused-parameter
@@ -66,7 +39,6 @@ if(CMAKE_CROSSCOMPILING)
     target_link_options(starcraft_recomp PRIVATE
         -fuse-ld=lld
         -nostdlib
-        "-Wl,--wrap=sceGnmVideoOutSubmitFlipAndWait"
         "-Wl,-pie,--eh-frame-hdr,-z,max-page-size=0x4000"
         "-Wl,--script=${OO_PS4_TOOLCHAIN}/link.x"
         "-L${OO_PS4_TOOLCHAIN}/lib"
@@ -74,18 +46,12 @@ if(CMAKE_CROSSCOMPILING)
     )
 
     target_link_libraries(starcraft_recomp PRIVATE
-        "-Wl,--start-group"
-        "${PS4_STACK}/vulkan-ps4/libvulkan_ps4.a"
-        "${PS4_STACK}/opengnm/libopengnm.a"
-        "${PS4_STACK}/opengnm-psbc/libpsbc.orbis.a"
-        "-Wl,--end-group"
-        SceGnmDriver
         SceVideoOut
         SceAudioOut
         ScePad
         SceUserService
         SceSystemService
-        c++ c++abi unwind c kernel
+        c kernel
     )
 
     set_target_properties(starcraft_recomp PROPERTIES SUFFIX ".elf")

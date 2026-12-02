@@ -364,6 +364,14 @@ uint32_t recomp_heap_alloc(RecompCpu *cpu, uint32_t size, int zero_init) {
     if (g_heap_cursor + total >= cpu->mem_size - 4096u) {
         pthread_mutex_unlock(&g_heap_mtx);
         fprintf(stderr, "[recomp] Out of arena heap memory! requested=%u\n", size);
+#ifdef __PS4__
+        {
+            extern void ps4_trace(const char *msg);
+            char oom[128];
+            snprintf(oom, sizeof(oom), "[OOM] requested=%u cursor=0x%08x mem_size=0x%08x", size, g_heap_cursor, cpu->mem_size);
+            ps4_trace(oom);
+        }
+#endif
         return 0;
     }
     uint32_t hdr = g_heap_cursor;
@@ -445,16 +453,30 @@ static __thread uint32_t g_call_ring_pos = 0;
 
 void recomp_dump_call_ring(void) {
     fprintf(stderr, "[recomp] recent calls:");
+#ifdef __PS4__
+    extern void ps4_trace(const char *msg);
+    char buf[512];
+    int pos = snprintf(buf, sizeof(buf), "[ring]");
+#endif
     for (int i = 0; i < 16; ++i) {
         uint32_t a = g_call_ring[(g_call_ring_pos + i) & 15u];
         if (a >= RECOMP_IAT_TRAMPOLINE_BASE && a < RECOMP_IAT_TRAMPOLINE_BASE + g_import_count * 4u) {
             uint32_t idx = (a - RECOMP_IAT_TRAMPOLINE_BASE) / 4u;
             fprintf(stderr, " %s", g_imports[idx].name);
+#ifdef __PS4__
+            if (pos < (int)sizeof(buf) - 1) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " %s", g_imports[idx].name);
+#endif
         } else {
             fprintf(stderr, " 0x%08x", a);
+#ifdef __PS4__
+            if (pos < (int)sizeof(buf) - 1) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " 0x%08x", a);
+#endif
         }
     }
     fprintf(stderr, "\n");
+#ifdef __PS4__
+    ps4_trace(buf);
+#endif
 }
 
 void recomp_call(RecompCpu *cpu, uint32_t addr) {

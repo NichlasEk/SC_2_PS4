@@ -135,6 +135,9 @@ static uint32_t make_com_object(RecompCpu *cpu, uint32_t iface_id, uint32_t extr
 /* --------------------------------------------------------------------------
  * Texture pixel conversion (16/32-bit DDPIXELFORMAT -> RGBA8888)
  * -------------------------------------------------------------------------- */
+static uint8_t *g_rgba_scratch = NULL;
+static size_t   g_rgba_scratch_cap = 0;
+
 static void upload_surface_to_hal(RecompCpu *cpu, uint32_t surf) {
     uint32_t w = mem_r32(cpu, surf + 16);
     uint32_t h = mem_r32(cpu, surf + 20);
@@ -152,19 +155,32 @@ static void upload_surface_to_hal(RecompCpu *cpu, uint32_t surf) {
     uint32_t ck_lo  = mem_r32(cpu, surf + 76);
     uint32_t ck_hi  = mem_r32(cpu, surf + 80);
 
-    uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
-    if (!rgba) return;
+    size_t need = (size_t)w * (size_t)h * 4u;
+    if (need > g_rgba_scratch_cap) {
+        uint8_t *nb = (uint8_t *)realloc(g_rgba_scratch, need);
+        if (!nb) return;
+        g_rgba_scratch = nb;
+        g_rgba_scratch_cap = need;
+    }
+    uint8_t *rgba = g_rgba_scratch;
+
+    uint32_t pal32[256];
+    if (bpp == 8) {
+        for (int i = 0; i < 256; ++i) {
+            pal32[i] = ((uint32_t)g_dd_palette[i][0]) |
+                       ((uint32_t)g_dd_palette[i][1] << 8) |
+                       ((uint32_t)g_dd_palette[i][2] << 16) |
+                       0xFF000000u;
+        }
+    }
 
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t *row = cpu->mem + pixels + y * pitch;
         uint8_t *dst = rgba + (size_t)y * (size_t)w * 4u;
         if (bpp == 8) {
+            uint32_t *dst32 = (uint32_t *)dst;
             for (uint32_t x = 0; x < w; ++x) {
-                uint8_t idx = row[x];
-                dst[x * 4u + 0] = g_dd_palette[idx][0];
-                dst[x * 4u + 1] = g_dd_palette[idx][1];
-                dst[x * 4u + 2] = g_dd_palette[idx][2];
-                dst[x * 4u + 3] = 255;
+                dst32[x] = pal32[row[x]];
             }
         } else if (bpp == 16) {
             for (uint32_t x = 0; x < w; ++x) {
@@ -212,7 +228,6 @@ static void upload_surface_to_hal(RecompCpu *cpu, uint32_t surf) {
     }
 
     hal_upload_texture(tex_id, (int)w, (int)h, rgba);
-    free(rgba);
 }
 
 /* Decode D3D7 FVF pre-transformed vertices into HalVertex[] */
@@ -921,13 +936,20 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                 stdcall_ret(cpu, 2, 0); return;
             }
             case 32: { /* Unlock(this, rc) */
-                upload_surface_to_hal(cpu, self);
                 if (self == g_primary_surf) {
-                    hal_draw_backbuffer_2d(mem_r32(cpu, self + 68));
-                    if (hal_present()) {
-                        cpu->halted = 1;
-                        cpu->exit_code = 0;
+                    static uint32_t s_last_unlock_ms = 0;
+                    uint32_t now = hal_get_time_ms();
+                    if (s_last_unlock_ms == 0 || (now - s_last_unlock_ms) >= 12u) {
+                        s_last_unlock_ms = now;
+                        upload_surface_to_hal(cpu, self);
+                        hal_draw_backbuffer_2d(mem_r32(cpu, self + 68));
+                        if (hal_present()) {
+                            cpu->halted = 1;
+                            cpu->exit_code = 0;
+                        }
                     }
+                } else {
+                    upload_surface_to_hal(cpu, self);
                 }
                 stdcall_ret(cpu, 2, 0); return;
             }
@@ -970,11 +992,16 @@ void recomp_com_dispatch(RecompCpu *cpu, uint32_t com_index) {
                         g_dd_palette[start + i][3] = 255;
                     }
                     if (g_primary_surf) {
-                        upload_surface_to_hal(cpu, g_primary_surf);
-                        hal_draw_backbuffer_2d(mem_r32(cpu, g_primary_surf + 68));
-                        if (hal_present()) {
-                            cpu->halted = 1;
-                            cpu->exit_code = 0;
+                        static uint32_t s_last_pal_ms = 0;
+                        uint32_t now = hal_get_time_ms();
+                        if (s_last_pal_ms == 0 || (now - s_last_pal_ms) >= 14u) {
+                            s_last_pal_ms = now;
+                            upload_surface_to_hal(cpu, g_primary_surf);
+                            hal_draw_backbuffer_2d(mem_r32(cpu, g_primary_surf + 68));
+                            if (hal_present()) {
+                                cpu->halted = 1;
+                                cpu->exit_code = 0;
+                            }
                         }
                     }
                 }
